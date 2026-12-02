@@ -5,7 +5,7 @@ import type * as GeoJSON from 'geojson';
 import { buildLrtDetails, buildStreetDetails, pxPerMetre } from './street-details-data.mjs';
 import type { LrtDetailsData, StreetDetailsData } from './street-details-data.mjs';
 
-export { buildLrtDetails, buildStreetDetails } from './street-details-data.mjs';
+export { buildLrtDetails, buildStreetDetails, isPedwayFeature } from './street-details-data.mjs';
 export type { LrtDetailsData, StreetDetailsData } from './street-details-data.mjs';
 
 export interface StreetDetailsOptions {
@@ -32,6 +32,9 @@ export function emptyStreetDetails(): StreetDetailsData {
         crosswalks: { type: 'FeatureCollection', features: [] },
         crosswalkRails: { type: 'FeatureCollection', features: [] },
         paths: { type: 'FeatureCollection', features: [] },
+        underpasses: { type: 'FeatureCollection', features: [] },
+        underpassRails: { type: 'FeatureCollection', features: [] },
+        underpassPortals: { type: 'FeatureCollection', features: [] },
         plazas: { type: 'FeatureCollection', features: [] },
         bikeways: { type: 'FeatureCollection', features: [] },
         lrtTracks: { type: 'FeatureCollection', features: [] },
@@ -94,6 +97,7 @@ function softenBasemapAtHighZoom(map: MaplibreMap): void {
     safePaint('highway-path', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.6, 0.85, 16.8, 0.14]);
     safePaint('bridge-path', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.6, 0.85, 16.8, 0.14]);
     safePaint('bridge-path-casing', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.6, 0.85, 16.8, 0.14]);
+    safePaint('tunnel-path', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.6, 0.85, 16.8, 0.14]);
     // Keep basemap transit rail subtle under our twin-rail LRT corridor.
     safePaint('railway-transit', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.4, 0.75, 16.4, 0.12]);
     safePaint('railway-transit-hatching', 'line-opacity', ['interpolate', ['linear'], ['zoom'], 15.4, 0.65, 16.4, 0.08]);
@@ -105,6 +109,9 @@ const SOURCE_IDS = {
     crosswalks: 'sd-crosswalks',
     crosswalkRails: 'sd-crosswalk-rails',
     paths: 'sd-paths',
+    underpasses: 'sd-underpasses',
+    underpassRails: 'sd-underpass-rails',
+    underpassPortals: 'sd-underpass-portals',
     plazas: 'sd-plazas',
     bikeways: 'sd-bikeways',
     lrtTracks: 'sd-lrt-tracks',
@@ -128,6 +135,9 @@ export function installStreetDetails(map: MaplibreMap, options: StreetDetailsOpt
         set(SOURCE_IDS.crosswalks, current.crosswalks);
         set(SOURCE_IDS.crosswalkRails, current.crosswalkRails);
         set(SOURCE_IDS.paths, current.paths);
+        set(SOURCE_IDS.underpasses, current.underpasses);
+        set(SOURCE_IDS.underpassRails, current.underpassRails);
+        set(SOURCE_IDS.underpassPortals, current.underpassPortals);
         set(SOURCE_IDS.plazas, current.plazas);
         set(SOURCE_IDS.bikeways, current.bikeways);
         set(SOURCE_IDS.lrtTracks, current.lrtTracks);
@@ -165,6 +175,9 @@ export function installStreetDetails(map: MaplibreMap, options: StreetDetailsOpt
         addSource(SOURCE_IDS.crosswalks, current.crosswalks);
         addSource(SOURCE_IDS.crosswalkRails, current.crosswalkRails);
         addSource(SOURCE_IDS.paths, current.paths);
+        addSource(SOURCE_IDS.underpasses, current.underpasses);
+        addSource(SOURCE_IDS.underpassRails, current.underpassRails);
+        addSource(SOURCE_IDS.underpassPortals, current.underpassPortals);
         addSource(SOURCE_IDS.plazas, current.plazas);
         addSource(SOURCE_IDS.bikeways, current.bikeways);
         addSource(SOURCE_IDS.lrtTracks, current.lrtTracks);
@@ -509,6 +522,59 @@ export function installStreetDetails(map: MaplibreMap, options: StreetDetailsOpt
                 'line-width': propMetreWidth(-0.2),
                 'line-dasharray': [0.18, 0.28],
                 'line-opacity': fadeIn(16.3, 17.3, 0.9)
+            }
+        }, beforeId);
+
+        // --- 8b. Pedestrian underpasses & building passages (recessed floor, dashed slate rails, portal mouths) ---
+        map.addLayer({
+            id: 'sd-underpasses-fill',
+            type: 'line',
+            source: SOURCE_IDS.underpasses,
+            minzoom: 15.6,
+            layout: buttLayout,
+            paint: {
+                'line-color': '#dfe2de',
+                'line-width': propMetreWidth(0),
+                'line-opacity': fadeIn(15.6, 16.6, 0.92)
+            }
+        }, beforeId);
+        map.addLayer({
+            id: 'sd-underpasses-treads',
+            type: 'line',
+            source: SOURCE_IDS.underpasses,
+            minzoom: 16.3,
+            filter: ['==', ['get', 'isSteps'], true],
+            layout: buttLayout,
+            paint: {
+                'line-color': '#8a948e',
+                'line-width': propMetreWidth(-0.2),
+                'line-dasharray': [0.18, 0.28],
+                'line-opacity': fadeIn(16.3, 17.3, 0.85)
+            }
+        }, beforeId);
+        map.addLayer({
+            id: 'sd-underpasses-rails',
+            type: 'line',
+            source: SOURCE_IDS.underpassRails,
+            minzoom: 15.8,
+            layout: buttLayout,
+            paint: {
+                'line-color': '#7b8680',
+                'line-width': fixedMetreWidth(0.24, 0.7),
+                'line-dasharray': [3.8, 2.8],
+                'line-opacity': fadeIn(15.8, 16.8, 0.92)
+            }
+        }, beforeId);
+        map.addLayer({
+            id: 'sd-underpasses-portals',
+            type: 'line',
+            source: SOURCE_IDS.underpassPortals,
+            minzoom: 16.0,
+            layout: roundLayout,
+            paint: {
+                'line-color': '#64706a',
+                'line-width': fixedMetreWidth(0.28, 0.85),
+                'line-opacity': fadeIn(16.0, 17.0, 0.95)
             }
         }, beforeId);
 

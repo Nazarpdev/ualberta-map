@@ -15,6 +15,7 @@ const ROAD_HIGHWAYS = new Set([
 const MAJOR_HIGHWAYS = new Set(['motorway', 'motorway_link', 'trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link']);
 const MEDIUM_HIGHWAYS = new Set(['tertiary', 'tertiary_link']);
 const PATH_HIGHWAYS = new Set(['footway', 'path', 'pedestrian', 'steps']);
+const PEDESTRIAN_UNDERPASS_HIGHWAYS = new Set(['footway', 'path', 'pedestrian', 'cycleway', 'steps']);
 const MARKED_CROSSING_TAGS = new Set(['zebra', 'ladder', 'lines', 'yes', 'surface']);
 const MARKED_CROSSING_FALLBACK = new Set(['marked', 'traffic_signals', 'pedestrian_signals']);
 const UNPAVED_SURFACES = new Set(['grass', 'ground', 'dirt', 'gravel', 'fine_gravel', 'compacted', 'woodchips', 'earth', 'unpaved', 'sand']);
@@ -77,17 +78,51 @@ function isOneway(props) {
     const value = tag(props, 'oneway');
     return value === 'yes' || value === '1' || value === 'true' || value === '-1';
 }
+function isIndoorCorridor(props) {
+    const indoor = tag(props, 'indoor');
+    return indoor === 'yes' || indoor === 'corridor';
+}
 function isUndergroundOrIndoor(props) {
     const tunnel = tag(props, 'tunnel');
-    const indoor = tag(props, 'indoor');
-    return tunnel === 'yes' || tunnel === 'covered'
-        || indoor === 'yes' || indoor === 'corridor'
+    return tunnel === 'yes' || tunnel === 'covered' || tunnel === 'building_passage'
+        || isIndoorCorridor(props)
         || parseLayer(props?.layer) < 0;
 }
 function isElevatedPedestrianBridge(props) {
     const bridge = tag(props, 'bridge');
     const manMade = tag(props, 'man_made');
     return bridge === 'yes' || bridge === 'pedestrian' || manMade === 'bridge';
+}
+/** True for indoor corridors and elevated pedestrian skybridges (excludes outdoor underpasses and vehicle tunnels). */
+export function isPedwayFeature(feature) {
+    if (feature.geometry?.type !== 'LineString')
+        return false;
+    const props = feature.properties ?? {};
+    if (isIndoorCorridor(props))
+        return true;
+    const highway = tag(props, 'highway');
+    if (ROAD_HIGHWAYS.has(highway))
+        return false;
+    return isElevatedPedestrianBridge(props);
+}
+/** Classify outdoor pedestrian underpasses / building passages / covered tunnels (excluding indoor corridors and service roads). */
+export function classifyPedestrianUnderpass(props) {
+    const highway = tag(props, 'highway');
+    if (!PEDESTRIAN_UNDERPASS_HIGHWAYS.has(highway))
+        return null;
+    if (isIndoorCorridor(props) || isElevatedPedestrianBridge(props))
+        return null;
+    const tunnel = tag(props, 'tunnel');
+    if (tunnel === 'building_passage')
+        return 'building_passage';
+    if (tunnel === 'covered')
+        return 'covered';
+    if (tunnel === 'yes')
+        return 'tunnel';
+    const covered = tag(props, 'covered');
+    if (covered === 'yes' && parseLayer(props?.layer) < 0)
+        return 'covered';
+    return null;
 }
 /** Compute total polyline length in metres. */
 export function lineLengthMetres(coords) {
@@ -380,6 +415,109 @@ export function buildLrtDetails(lrtData) {
         lrtPlatforms: { type: 'FeatureCollection', features: lrtPlatforms }
     };
 }
+function pointToSegmentDistanceMetres(pt, a, b) {
+    const kx = METRES_PER_DEG_LAT * Math.cos(pt[1] * Math.PI / 180);
+    const ky = METRES_PER_DEG_LAT;
+    const ax = (a[0] - pt[0]) * kx;
+    const ay = (a[1] - pt[1]) * ky;
+    const bx = (b[0] - pt[0]) * kx;
+    const by = (b[1] - pt[1]) * ky;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-9)
+        return Math.hypot(ax, ay);
+    const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
+    return Math.hypot(ax + t * dx, ay + t * dy);
+}
+function endpointTouchesOtherUnderpass(pt, selfIndex, underpasses) {
+    for (let j = 0; j < underpasses.length; j++) {
+        if (j === selfIndex)
+            continue;
+        const other = underpasses[j].geometry.coordinates;
+        for (let k = 1; k < other.length; k++) {
+            if (pointToSegmentDistanceMetres(pt, other[k - 1], other[k]) <= 1.5)
+                return true;
+        }
+    }
+    return false;
+}
+/** Build an architectural tunnel mouth bracket (headwall + splayed outer wing ticks) at an underpass portal. */
+function buildPortalBracket(origin, inwardTarget, widthM) {
+    const kx = METRES_PER_DEG_LAT * Math.cos(origin[1] * Math.PI / 180);
+    const ky = METRES_PER_DEG_LAT;
+    const dx = (inwardTarget[0] - origin[0]) * kx;
+    const dy = (inwardTarget[1] - origin[1]) * ky;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6)
+        return null;
+    // Unit inward tangent T and right-hand normal N.
+    const tx = dx / len;
+    const ty = dy / len;
+    const nx = ty;
+    const ny = -tx;
+    const halfW = widthM / 2;
+    const postHalf = halfW + 0.08;
+    const wingHalf = halfW + 0.55;
+    const wingOut = 0.55;
+    const toLonLat = (mx, my) => [
+        origin[0] + mx / kx,
+        origin[1] + my / ky
+    ];
+    return [
+        toLonLat(-tx * wingOut - nx * wingHalf, -ty * wingOut - ny * wingHalf),
+        toLonLat(-nx * postHalf, -ny * postHalf),
+        toLonLat(nx * postHalf, ny * postHalf),
+        toLonLat(-tx * wingOut + nx * wingHalf, -ty * wingOut + ny * wingHalf)
+    ];
+}
+function buildUnderpassPortals(underpasses) {
+    const portals = [];
+    for (let i = 0; i < underpasses.length; i++) {
+        const feature = underpasses[i];
+        const coords = feature.geometry.coordinates;
+        if (coords.length < 2 || feature.properties.lengthM < 1.5)
+            continue;
+        const { tunnelKind, widthM } = feature.properties;
+        const start = coords[0];
+        let startInward = null;
+        for (let k = 1; k < coords.length; k++) {
+            if (Math.abs(coords[k][0] - start[0]) > 1e-9 || Math.abs(coords[k][1] - start[1]) > 1e-9) {
+                startInward = coords[k];
+                break;
+            }
+        }
+        if (startInward && !endpointTouchesOtherUnderpass(start, i, underpasses)) {
+            const bracket = buildPortalBracket(start, startInward, widthM);
+            if (bracket) {
+                portals.push({
+                    type: 'Feature',
+                    properties: { tunnelKind, end: 'start', widthM },
+                    geometry: { type: 'LineString', coordinates: bracket }
+                });
+            }
+        }
+        const end = coords[coords.length - 1];
+        let endInward = null;
+        for (let k = coords.length - 2; k >= 0; k--) {
+            if (Math.abs(coords[k][0] - end[0]) > 1e-9 || Math.abs(coords[k][1] - end[1]) > 1e-9) {
+                endInward = coords[k];
+                break;
+            }
+        }
+        if (endInward && !endpointTouchesOtherUnderpass(end, i, underpasses)) {
+            const bracket = buildPortalBracket(end, endInward, widthM);
+            if (bracket) {
+                portals.push({
+                    type: 'Feature',
+                    properties: { tunnelKind, end: 'end', widthM },
+                    geometry: { type: 'LineString', coordinates: bracket }
+                });
+            }
+        }
+    }
+    return portals;
+}
 /** Classify and enrich merged campus GeoJSON (+ optional LRT GeoJSON) into typed layers. */
 export function buildStreetDetails(streetData, lrtData) {
     const roads = [];
@@ -387,15 +525,75 @@ export function buildStreetDetails(streetData, lrtData) {
     const crosswalks = [];
     const crosswalkRails = [];
     const paths = [];
+    const underpasses = [];
+    const underpassRails = [];
     const plazas = [];
     const bikeways = [];
     for (const feature of streetData?.features ?? []) {
         const props = feature.properties ?? {};
         const geom = feature.geometry;
-        if (!geom || isUndergroundOrIndoor(props))
+        if (!geom)
             continue;
         const highway = tag(props, 'highway');
         if (!highway)
+            continue;
+        // Outdoor pedestrian underpasses & building passages (excluded from roads & indoor pedways).
+        if (geom.type === 'LineString' && geom.coordinates.length >= 2) {
+            const tunnelKind = classifyPedestrianUnderpass(props);
+            if (tunnelKind) {
+                const coords = geom.coordinates;
+                const isSteps = highway === 'steps';
+                const isCycleway = highway === 'cycleway';
+                const footway = tag(props, 'footway');
+                const surfaceKind = classifySurface(props, highway);
+                const explicitWidth = parseWidthMetres(props.width);
+                let widthM;
+                if (explicitWidth != null) {
+                    widthM = Math.min(6, Math.max(1.4, explicitWidth));
+                }
+                else if (isSteps) {
+                    widthM = 2.4;
+                }
+                else if (highway === 'pedestrian') {
+                    widthM = 3.2;
+                }
+                else if (footway === 'sidewalk') {
+                    widthM = 2.2;
+                }
+                else {
+                    widthM = 2.6;
+                }
+                const lengthM = Number(lineLengthMetres(coords).toFixed(2));
+                const id = typeof props['@id'] === 'string' ? props['@id'] : undefined;
+                underpasses.push({
+                    type: 'Feature',
+                    properties: {
+                        id,
+                        kind: 'underpass',
+                        tunnelKind,
+                        highway,
+                        surfaceKind,
+                        isSteps,
+                        isCycleway,
+                        widthM,
+                        lengthM
+                    },
+                    geometry: { type: 'LineString', coordinates: coords }
+                });
+                const half = Number((widthM / 2).toFixed(2));
+                underpassRails.push({
+                    type: 'Feature',
+                    properties: { tunnelKind, side: 'left', widthM },
+                    geometry: { type: 'LineString', coordinates: offsetLineString(coords, -half) }
+                }, {
+                    type: 'Feature',
+                    properties: { tunnelKind, side: 'right', widthM },
+                    geometry: { type: 'LineString', coordinates: offsetLineString(coords, half) }
+                });
+                continue;
+            }
+        }
+        if (isUndergroundOrIndoor(props))
             continue;
         // Mapped pedestrian plazas and bus platforms.
         if (geom.type === 'Polygon' || geom.type === 'MultiPolygon') {
@@ -564,6 +762,7 @@ export function buildStreetDetails(streetData, lrtData) {
             });
         }
     }
+    const underpassPortals = buildUnderpassPortals(underpasses);
     const lrt = buildLrtDetails(lrtData);
     return {
         roads: { type: 'FeatureCollection', features: roads },
@@ -571,6 +770,9 @@ export function buildStreetDetails(streetData, lrtData) {
         crosswalks: { type: 'FeatureCollection', features: crosswalks },
         crosswalkRails: { type: 'FeatureCollection', features: crosswalkRails },
         paths: { type: 'FeatureCollection', features: paths },
+        underpasses: { type: 'FeatureCollection', features: underpasses },
+        underpassRails: { type: 'FeatureCollection', features: underpassRails },
+        underpassPortals: { type: 'FeatureCollection', features: underpassPortals },
         plazas: { type: 'FeatureCollection', features: plazas },
         bikeways: { type: 'FeatureCollection', features: bikeways },
         ...lrt

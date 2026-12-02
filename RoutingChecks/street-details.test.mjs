@@ -6,7 +6,9 @@ import {
     buildLrtDetails,
     buildStreetDetails,
     classifyCrosswalk,
+    classifyPedestrianUnderpass,
     classifySurface,
+    isPedwayFeature,
     lineLengthMetres,
     offsetLineString,
     parseWidthMetres,
@@ -169,26 +171,62 @@ test('crosswalk classification handles zebra, ladder, lines, fallback marked, cy
     assert.equal(out.paths.features.length, 0);
 });
 
-test('paths respect surface hierarchy and exclude tunnels, indoor corridors, and pedestrian bridges', () => {
+test('paths respect surface hierarchy, route pedestrian underpasses separately, and exclude indoor corridors, bridges, and service tunnels', () => {
     assert.equal(classifySurface({ surface: 'paving_stones' }, 'footway'), 'paving_stones');
     assert.equal(classifySurface({ surface: 'concrete' }, 'footway'), 'concrete');
     assert.equal(classifySurface({ surface: 'asphalt' }, 'footway'), 'asphalt');
     assert.equal(classifySurface({ surface: 'grass' }, 'path'), 'unpaved');
 
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', tunnel: 'yes', layer: '-1' }), 'tunnel');
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', tunnel: 'covered', layer: '-1' }), 'covered');
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', tunnel: 'building_passage' }), 'building_passage');
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', covered: 'yes', layer: '-1' }), 'covered');
+    assert.equal(classifyPedestrianUnderpass({ highway: 'service', tunnel: 'yes', layer: '-1' }), null);
+    assert.equal(classifyPedestrianUnderpass({ highway: 'service', tunnel: 'building_passage' }), null);
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', indoor: 'corridor', tunnel: 'yes' }), null);
+    assert.equal(classifyPedestrianUnderpass({ highway: 'footway', layer: '-1' }), null);
+
+    const cabSabUnderpass = { type: 'Feature', properties: { '@id': 'way/317637265', highway: 'footway', tunnel: 'yes', layer: '-1', surface: 'concrete' }, geometry: nsLine(53.5262, 53.5263, -113.5248) };
+    const coveredPassage = { type: 'Feature', properties: { highway: 'footway', tunnel: 'covered' }, geometry: nsLine(53.5207, 53.5208, -113.5266) };
+    const buildingPassage = { type: 'Feature', properties: { highway: 'footway', tunnel: 'building_passage' }, geometry: nsLine(53.5267, 53.5268, -113.5207) };
+    const indoorCorridor = { type: 'Feature', properties: { '@id': 'way/1312307217', highway: 'footway', indoor: 'corridor', man_made: 'bridge', layer: '1' }, geometry: nsLine() };
+    const skybridge = { type: 'Feature', properties: { highway: 'footway', bridge: 'yes', layer: '1' }, geometry: nsLine() };
+    const serviceTunnel = { type: 'Feature', properties: { highway: 'service', tunnel: 'yes', layer: '-1' }, geometry: nsLine() };
+
+    assert.equal(isPedwayFeature(cabSabUnderpass), false);
+    assert.equal(isPedwayFeature(coveredPassage), false);
+    assert.equal(isPedwayFeature(buildingPassage), false);
+    assert.equal(isPedwayFeature(serviceTunnel), false);
+    assert.equal(isPedwayFeature(indoorCorridor), true);
+    assert.equal(isPedwayFeature(skybridge), true);
+
     const out = buildStreetDetails(fc(
         { type: 'Feature', properties: { highway: 'footway', surface: 'paving_stones' }, geometry: nsLine() },
         { type: 'Feature', properties: { highway: 'footway', footway: 'sidewalk', surface: 'concrete' }, geometry: nsLine() },
         { type: 'Feature', properties: { highway: 'steps' }, geometry: nsLine() },
-        { type: 'Feature', properties: { highway: 'footway', tunnel: 'yes', layer: '-1' }, geometry: nsLine() },
-        { type: 'Feature', properties: { highway: 'footway', tunnel: 'covered' }, geometry: nsLine() },
-        { type: 'Feature', properties: { highway: 'footway', indoor: 'corridor' }, geometry: nsLine() },
-        { type: 'Feature', properties: { highway: 'footway', bridge: 'yes', layer: '1' }, geometry: nsLine() },
+        cabSabUnderpass,
+        coveredPassage,
+        buildingPassage,
+        indoorCorridor,
+        skybridge,
         { type: 'Feature', properties: { highway: 'footway', bridge: 'pedestrian' }, geometry: nsLine() },
+        serviceTunnel,
         { type: 'Feature', properties: { highway: 'service', layer: '-1' }, geometry: nsLine() }
     ));
 
     assert.equal(out.paths.features.length, 3);
     assert.equal(out.roads.features.length, 0);
+    assert.equal(out.underpasses.features.length, 3);
+    assert.equal(out.underpassRails.features.length, 6);
+    assert.equal(out.underpassPortals.features.length, 6);
+    assert.deepEqual(
+        out.underpasses.features.map(f => [f.properties.kind, f.properties.tunnelKind, f.properties.widthM]),
+        [
+            ['underpass', 'tunnel', 2.6],
+            ['underpass', 'covered', 2.6],
+            ['underpass', 'building_passage', 2.6]
+        ]
+    );
     assert.deepEqual(
         out.paths.features.map(f => [f.properties.surfaceKind, f.properties.isSidewalk, f.properties.isSteps, f.properties.widthM]),
         [
@@ -197,6 +235,14 @@ test('paths respect surface hierarchy and exclude tunnels, indoor corridors, and
             ['concrete', false, true, 2.4]
         ]
     );
+
+    // Connected underpass T-junction skips placing a portal at the shared interior junction.
+    const tJunction = buildStreetDetails(fc(
+        { type: 'Feature', properties: { highway: 'footway', tunnel: 'covered', layer: '-1' }, geometry: { type: 'LineString', coordinates: [[-113.5268, 53.52075], [-113.5266, 53.52075], [-113.5264, 53.52075]] } },
+        { type: 'Feature', properties: { highway: 'footway', tunnel: 'covered', layer: '-1' }, geometry: { type: 'LineString', coordinates: [[-113.5266, 53.52075], [-113.5266, 53.52068]] } }
+    ));
+    assert.equal(tJunction.underpasses.features.length, 2);
+    assert.equal(tJunction.underpassPortals.features.length, 3);
 });
 
 test('bikeways detect standalone cycleways, segregated bike paths, road bike lanes, and crossings', () => {
@@ -270,6 +316,27 @@ test('real campus GeoJSON + LRT data produces clean, sane street detail layers',
     assert.ok(details.paths.features.filter(f => f.properties.isSteps).length >= 50, 'campus stairs extracted');
     assert.ok(details.paths.features.filter(f => f.properties.isSidewalk).length >= 100, 'campus sidewalks extracted');
     assert.ok(details.paths.features.some(f => f.properties.surfaceKind === 'paving_stones'), 'paving_stones paths present');
+    assert.ok(details.underpasses.features.length >= 6, 'campus pedestrian underpasses extracted');
+    assert.equal(details.underpassRails.features.length, details.underpasses.features.length * 2, 'twin rails per underpass');
+    assert.ok(details.underpassPortals.features.length >= details.underpasses.features.length, 'portal brackets generated for underpass mouths');
+    const cabSabUnderpass = details.underpasses.features.find(f => f.properties.id === 'way/317637265');
+    assert.ok(cabSabUnderpass, 'CAB-SAB underpass way/317637265 extracted');
+    assert.equal(cabSabUnderpass.properties.kind, 'underpass');
+    assert.equal(cabSabUnderpass.properties.tunnelKind, 'tunnel');
+    assert.equal(cabSabUnderpass.properties.widthM, 2.6);
+    assert.ok(details.underpasses.features.some(f => f.properties.id === 'way/317635980'), 'Tory underpass extracted');
+    assert.ok(details.underpasses.features.some(f => f.properties.id === 'way/328042837'), 'HUB building passage extracted');
+    assert.ok(details.underpasses.features.every(f => f.properties.highway !== 'service'), 'service tunnels excluded from underpasses');
+
+    // CAB-SAB outdoor underpass is NOT a green pedway, while CAB-SAB indoor corridor stays one.
+    const rawCabSabUnderpass = merged.features.find(f => f.properties?.['@id'] === 'way/317637265');
+    const rawCabSabIndoor = merged.features.find(f => f.properties?.['@id'] === 'way/1312307217');
+    const rawServiceTunnel = merged.features.find(f => f.properties?.['@id'] === 'way/432827550');
+    assert.ok(rawCabSabUnderpass && rawCabSabIndoor && rawServiceTunnel);
+    assert.equal(isPedwayFeature(rawCabSabUnderpass), false, 'CAB-SAB underpass not misclassified as pedway');
+    assert.equal(isPedwayFeature(rawCabSabIndoor), true, 'CAB-SAB indoor corridor stays a pedway');
+    assert.equal(isPedwayFeature(rawServiceTunnel), false, 'service road tunnel not misclassified as pedway');
+
     assert.ok(details.bikeways.features.length >= 25, 'campus bikeways extracted');
     assert.ok(details.lrtTracks.features.length >= 10, 'surface/bridge LRT tracks extracted');
     assert.equal(details.lrtRails.features.length, details.lrtTracks.features.length * 2, 'twin rails per track');
@@ -281,7 +348,8 @@ test('real campus GeoJSON + LRT data produces clean, sane street detail layers',
     // Every generated LineString coordinate must be finite and in the Edmonton campus region.
     const lineCollections = [
         details.roads, details.laneDividers, details.crosswalks,
-        details.crosswalkRails, details.paths, details.bikeways,
+        details.crosswalkRails, details.paths, details.underpasses,
+        details.underpassRails, details.underpassPortals, details.bikeways,
         details.lrtTracks, details.lrtRails
     ];
     for (const collection of lineCollections) {
@@ -326,7 +394,8 @@ test('installStreetDetails produces valid MapLibre style layers inserted below s
 
     const controller = installStreetDetails(fakeMap);
     const sample = buildStreetDetails(fc(
-        { type: 'Feature', properties: { highway: 'secondary', lanes: '4' }, geometry: nsLine() }
+        { type: 'Feature', properties: { highway: 'secondary', lanes: '4' }, geometry: nsLine() },
+        { type: 'Feature', properties: { '@id': 'way/317637265', highway: 'footway', tunnel: 'yes', layer: '-1' }, geometry: nsLine() }
     ));
     // Data arriving before style load is retained and applied on load.
     controller.setData(sample);
@@ -339,12 +408,21 @@ test('installStreetDetails produces valid MapLibre style layers inserted below s
     assert.ok(layers.some(l => l.id === 'sd-roads-fill'));
     assert.ok(layers.some(l => l.id === 'sd-crosswalks-zebra'));
     assert.ok(layers.some(l => l.id === 'sd-steps-treads'));
+    assert.ok(layers.some(l => l.id === 'sd-underpasses-fill'));
+    assert.ok(layers.some(l => l.id === 'sd-underpasses-rails'));
+    assert.ok(layers.some(l => l.id === 'sd-underpasses-portals'));
     assert.ok(layers.some(l => l.id === 'sd-lrt-rails'));
     assert.equal(sources['sd-roads'].data.features.length, 1);
+    assert.equal(sources['sd-underpasses'].data.features.length, 1);
+    assert.equal(sources['sd-underpass-rails'].data.features.length, 2);
+    assert.equal(sources['sd-underpass-portals'].data.features.length, 2);
 
     // Subsequent updates push live data to existing sources.
     controller.setData(emptyStreetDetails());
     assert.equal(pushed['sd-roads'].features.length, 0);
+    assert.equal(pushed['sd-underpasses'].features.length, 0);
+    assert.equal(pushed['sd-underpass-rails'].features.length, 0);
+    assert.equal(pushed['sd-underpass-portals'].features.length, 0);
 
     const errors = validateStyleMin({ version: 8, sources, layers });
     assert.deepEqual(errors, []);

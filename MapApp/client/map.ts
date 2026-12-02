@@ -8,7 +8,7 @@ import type * as GeoJSON from 'geojson';
 import type { Map as MaplibreMap } from 'maplibre-gl';
 import { toPadding } from './map3d-data.mjs';
 import type { Map3d } from './map3d.mjs';
-import { buildLrtDetails, buildStreetDetails, installStreetDetails } from './street-details.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails, isPedwayFeature } from './street-details.mjs';
 import type { LrtDetailsData, StreetDetailsController, StreetDetailsData } from './street-details.mjs';
 
 const centerLimit = L.latLngBounds(
@@ -203,12 +203,8 @@ const isEntrance = (feature: GeoJSON.Feature): boolean => feature.geometry?.type
     && Boolean(feature.properties?.entrance) && feature.properties!.entrance !== 'no';
 const isBuildingOutline = (feature: GeoJSON.Feature): boolean =>
     (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon') && Boolean(feature.properties?.building);
-/** Bridges, tunnels and indoor corridors that join buildings. */
-const isPedway = (feature: GeoJSON.Feature): boolean => {
-    const tags = feature.properties ?? {};
-    return feature.geometry?.type === 'LineString' && (['yes', 'corridor'].includes(tags.indoor)
-        || ['yes', 'pedestrian'].includes(tags.bridge) || tags.man_made === 'bridge' || ['yes', 'covered'].includes(tags.tunnel));
-};
+/** Elevated pedestrian bridges and indoor corridors that join buildings (excludes outdoor underpasses & vehicle tunnels). */
+const isPedway = (feature: GeoJSON.Feature): boolean => isPedwayFeature(feature);
 
 /** Entrances only help once the map is close enough to tell them apart. */
 function syncEntrances(): void {

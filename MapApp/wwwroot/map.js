@@ -3,7 +3,7 @@ import { createCscMap } from './csc-map.mjs';
 import { createUcommMap } from './ucomm-map.mjs';
 import { requestCampusRoute } from './route-client.mjs';
 import { toPadding } from './map3d-data.mjs';
-import { buildLrtDetails, buildStreetDetails, installStreetDetails } from './street-details.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails, isPedwayFeature } from './street-details.mjs';
 const centerLimit = L.latLngBounds([53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
 [53.5310, -113.5150] // Northeast corner (Saskatchewan Dr / 112 St)
 ).pad(0.2); // campus + a bit extra; applies to the center so it never changes with zoom
@@ -186,12 +186,8 @@ const entranceIcon = L.divIcon({
 const isEntrance = (feature) => feature.geometry?.type === 'Point'
     && Boolean(feature.properties?.entrance) && feature.properties.entrance !== 'no';
 const isBuildingOutline = (feature) => (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon') && Boolean(feature.properties?.building);
-/** Bridges, tunnels and indoor corridors that join buildings. */
-const isPedway = (feature) => {
-    const tags = feature.properties ?? {};
-    return feature.geometry?.type === 'LineString' && (['yes', 'corridor'].includes(tags.indoor)
-        || ['yes', 'pedestrian'].includes(tags.bridge) || tags.man_made === 'bridge' || ['yes', 'covered'].includes(tags.tunnel));
-};
+/** Elevated pedestrian bridges and indoor corridors that join buildings (excludes outdoor underpasses & vehicle tunnels). */
+const isPedway = (feature) => isPedwayFeature(feature);
 /** Entrances only help once the map is close enough to tell them apart. */
 function syncEntrances() {
     const wanted = el('showEntrances').checked && map.getZoom() >= 17.5;
