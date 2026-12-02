@@ -1,17 +1,158 @@
 /** The 3D campus view: a MapLibre map (pitch/rotate) with the real building
  *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
 import * as THREE from 'three';
-import { clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
+import { clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
 const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
-const HOVER_EMISSIVE = 0x3a3a3a;
+const ROOF_COLORS = { base: '#cfc7bc', indoor: '#a9ccb4', start: '#2c7754', end: '#b5362c' };
+const HOVER_EMISSIVE = 0x303030;
+const EDGE_OPACITY = 0.25;
+const SHADOW_OPACITY = 0.22;
+const SUN_DIR = new THREE.Vector3(-0.45, -0.7, 1).normalize();
+const CATEGORY_INDEX = {
+    default: 0,
+    modern: 1,
+    historic: 2,
+    residential: 3,
+    parking: 4
+};
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
 const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t) => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
+const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v2';
+function createBuildingMaterial(uCameraPos, uniforms) {
+    const material = new THREE.MeshStandardMaterial({
+        color: COLORS.base,
+        roughness: 0.8,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+    });
+    material.customProgramCacheKey = BUILDING_SHADER_CACHE_KEY;
+    material.onBeforeCompile = shader => {
+        shader.uniforms.uCameraPos = uCameraPos;
+        shader.uniforms.uRoofColor = uniforms.uRoofColor;
+        shader.uniforms.uBuildingHeight = uniforms.uBuildingHeight;
+        shader.uniforms.uLevels = uniforms.uLevels;
+        shader.uniforms.uCategory = uniforms.uCategory;
+        shader.uniforms.uStateTintStrength = uniforms.uStateTintStrength;
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', `#include <common>
+attribute float aAo;
+uniform vec3 uCameraPos;
+varying vec3 vModelPos;
+varying vec3 vModelNormal;
+varying float vAo;`)
+            .replace('#include <begin_vertex>', `#include <begin_vertex>
+vModelPos = transformed;
+float bldgNormLen = length(objectNormal);
+vModelNormal = bldgNormLen > 1e-6 ? objectNormal / bldgNormLen : vec3(0.0, 0.0, 1.0);
+vAo = aAo;`)
+            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+        shader.fragmentShader = shader.fragmentShader
+            .replace('#include <common>', `#include <common>
+uniform vec3 uRoofColor;
+uniform float uBuildingHeight;
+uniform float uLevels;
+uniform float uCategory;
+uniform float uStateTintStrength;
+varying vec3 vModelPos;
+varying vec3 vModelNormal;
+varying float vAo;`)
+            .replace('#include <color_fragment>', `#include <color_fragment>
+float bldgFragNormLen = length(vModelNormal);
+vec3 bldgNorm = bldgFragNormLen > 1e-6 ? vModelNormal / bldgFragNormLen : vec3(0.0, 0.0, 1.0);
+float bldgIsRoof = smoothstep(0.55, 0.72, abs(bldgNorm.z));
+float bldgWallMask = 1.0 - bldgIsRoof;
+
+diffuseColor.rgb = mix(diffuseColor.rgb, uRoofColor, bldgIsRoof);
+float bldgParapetGate = step(4.0, uBuildingHeight);
+float bldgTopDist = max(0.0, uBuildingHeight - vModelPos.z);
+float bldgParapet = bldgWallMask * bldgParapetGate * (1.0 - smoothstep(0.45, 0.65, bldgTopDist));
+float bldgReveal = bldgWallMask * bldgParapetGate * smoothstep(0.55, 0.70, bldgTopDist) * (1.0 - smoothstep(1.05, 1.25, bldgTopDist));
+diffuseColor.rgb = mix(diffuseColor.rgb, uRoofColor * 0.92, bldgParapet * 0.85);
+diffuseColor.rgb *= mix(1.0, 0.90, bldgReveal);
+
+vec3 bldgFaceCross = cross(dFdx(vModelPos), dFdy(vModelPos));
+vec3 bldgFaceNorm = length(bldgFaceCross) > 1e-8 ? normalize(bldgFaceCross) : bldgNorm;
+vec2 bldgHNorm = length(bldgFaceNorm.xy) > 1e-4 ? normalize(bldgFaceNorm.xy) : (length(bldgNorm.xy) > 1e-4 ? normalize(bldgNorm.xy) : vec2(1.0, 0.0));
+float bldgWallU = dot(vModelPos.xy, vec2(-bldgHNorm.y, bldgHNorm.x));
+float bldgWallZ = vModelPos.z;
+float bldgFloorH = clamp(uBuildingHeight / max(uLevels, 1.0), 2.8, 5.2);
+
+float bldgBayW = 3.4;
+float bldgWinW = 0.56;
+float bldgWinH = 0.50;
+bool bldgIsModern = uCategory > 0.5 && uCategory < 1.5;
+bool bldgIsHistoric = uCategory > 1.5 && uCategory < 2.5;
+bool bldgIsResidential = uCategory > 2.5 && uCategory < 3.5;
+bool bldgIsParking = uCategory > 3.5;
+if (bldgIsModern) {
+    bldgBayW = 3.6; bldgWinW = 0.76; bldgWinH = 0.58;
+} else if (bldgIsHistoric) {
+    bldgBayW = 3.0; bldgWinW = 0.46; bldgWinH = 0.52;
+} else if (bldgIsResidential) {
+    bldgBayW = 3.2; bldgWinW = 0.50; bldgWinH = 0.48;
+} else if (bldgIsParking) {
+    bldgBayW = 4.0; bldgWinW = 1.0; bldgWinH = 0.42;
+}
+
+float bldgUCell = fract(bldgWallU / bldgBayW);
+float bldgZCell = fract(bldgWallZ / bldgFloorH);
+float bldgPxHoriz = max(max(length(dFdx(vModelPos.xy)), length(dFdy(vModelPos.xy))), 1e-4);
+float bldgDu = bldgPxHoriz / bldgBayW;
+float bldgDz = max(fwidth(bldgWallZ), 1e-4) / bldgFloorH;
+float bldgAaFade = 1.0 - smoothstep(0.32, 1.05, max(bldgDu, bldgDz));
+
+float bldgUMask = bldgIsParking ? 1.0 : (1.0 - smoothstep(bldgWinW * 0.5 - bldgDu, bldgWinW * 0.5 + bldgDu, abs(bldgUCell - 0.5)));
+float bldgZMask = 1.0 - smoothstep(bldgWinH * 0.5 - bldgDz, bldgWinH * 0.5 + bldgDz, abs(bldgZCell - 0.52));
+
+float bldgPlinthEnd = smoothstep(bldgFloorH * 0.72, bldgFloorH * 1.02, bldgWallZ);
+float bldgTopEnd = smoothstep(0.55, 1.25, uBuildingHeight - bldgWallZ);
+float bldgHeightGate = smoothstep(4.5, 6.0, uBuildingHeight);
+float bldgFacadeZone = bldgWallMask * bldgPlinthEnd * bldgTopEnd * bldgHeightGate * bldgAaFade;
+
+float bldgPlinthDark = bldgWallMask * bldgHeightGate * (1.0 - smoothstep(bldgFloorH * 0.65, bldgFloorH * 0.95, bldgWallZ));
+diffuseColor.rgb *= mix(1.0, 0.87, bldgPlinthDark);
+
+float bldgSpandrelDist = min(bldgZCell, 1.0 - bldgZCell);
+float bldgSpandrel = bldgFacadeZone * (1.0 - smoothstep(0.03, 0.03 + bldgDz * 1.5, bldgSpandrelDist));
+diffuseColor.rgb *= mix(1.0, bldgIsHistoric ? 0.90 : 0.93, bldgSpandrel);
+
+float bldgOpeningMask = bldgFacadeZone * bldgUMask * bldgZMask;
+float bldgWinMask = bldgIsParking ? 0.0 : bldgOpeningMask;
+float bldgParkingSlit = bldgIsParking ? bldgOpeningMask : 0.0;
+
+vec3 bldgGlassTint = bldgIsModern ? vec3(0.085, 0.140, 0.215) : vec3(0.095, 0.145, 0.205);
+float bldgGlassMix = clamp(uStateTintStrength + (bldgIsModern ? 0.14 : 0.0), 0.0, 0.75);
+vec3 bldgGlassColor = mix(diffuseColor.rgb * 0.42, bldgGlassTint, bldgGlassMix);
+diffuseColor.rgb = mix(diffuseColor.rgb, bldgGlassColor, bldgWinMask * 0.88);
+diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.24, bldgParkingSlit * 0.88);
+
+float bldgGroundAo = mix(0.76, 1.0, smoothstep(0.0, 6.0, vModelPos.z));
+float bldgHFrac = clamp(vModelPos.z / max(uBuildingHeight, 1.0), 0.0, 1.0);
+float bldgTallLift = smoothstep(10.0, 45.0, uBuildingHeight);
+vec3 bldgHeightGrad = mix(vec3(1.0), vec3(1.045, 1.038, 1.022), bldgHFrac * (0.45 + 0.55 * bldgTallLift));
+diffuseColor.rgb *= bldgGroundAo * bldgHeightGrad;`)
+            .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+roughnessFactor = mix(0.78, 0.90, bldgIsRoof);
+roughnessFactor = mix(roughnessFactor, 0.24, bldgWinMask);
+roughnessFactor = mix(roughnessFactor, 0.94, bldgParkingSlit);`)
+            .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
+metalnessFactor = mix(0.02, 0.16, bldgWinMask);`)
+            .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+float bldgBakedAo = mix(0.55, 1.0, vAo);
+reflectedLight.indirectDiffuse *= bldgBakedAo;
+reflectedLight.directDiffuse *= mix(0.84, 1.0, vAo);`);
+    };
+    return material;
+}
 export function createMap3d(options) {
     const { container, campusBounds } = options;
     const indoorKeys = new Set(options.indoorNames.map(normalizeName));
@@ -40,18 +181,52 @@ export function createMap3d(options) {
     // --- three.js scene -------------------------------------------------
     const scene = new THREE.Scene();
     const camera = new THREE.Camera();
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x8d8a83, 1.9);
+    const uCameraPos = { value: new THREE.Vector3(0, -300, 300) };
+    const hemi = new THREE.HemisphereLight(0xf6f8fc, 0x9b9388, 1.35);
     hemi.position.set(0, 0, 1); // model space is z-up
-    const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+    const sun = new THREE.DirectionalLight(0xfff7eb, 2.05);
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
-    scene.add(hemi, sun);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.25;
+    sun.shadow.camera.up.set(0, 0, 1);
+    const fill = new THREE.DirectionalLight(0xdbe7f6, 0.42);
+    fill.position.set(0.55, 0.65, 0.6);
+    fill.castShadow = false;
+    scene.add(hemi, sun, sun.target, fill);
+    const edgeGroup = new THREE.Group();
+    edgeGroup.renderOrder = 2;
+    edgeGroup.visible = false;
+    const edgeMaterial = new THREE.LineBasicMaterial({
+        color: 0x3b352d,
+        transparent: true,
+        opacity: 0,
+        depthTest: true,
+        depthWrite: false
+    });
+    scene.add(edgeGroup);
+    const shadowMaterial = new THREE.ShadowMaterial({
+        color: 0x1a1e24,
+        opacity: 0,
+        transparent: true,
+        depthWrite: false
+    });
+    let shadowCatcher = null;
+    let shadowDirty = false;
     const buildings = [];
     const modelMatrix = new THREE.Matrix4();
     /** Building opacity: 0 invisible, 1 solid. */
     let opacity = 0;
     // While fading, a depth-only pass first, so only the front-most surfaces
     // blend (otherwise back walls show through front walls mid-fade).
-    const depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+    const depthOnly = new THREE.MeshBasicMaterial({
+        colorWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+    });
     let origin = null, metre = 1;
     let renderer = null;
     let haveMatrix = false;
@@ -61,6 +236,11 @@ export function createMap3d(options) {
     function warmUp(target) {
         needsWarmUp = false;
         const sample = buildings[0].material;
+        const prevEdgeVisible = edgeGroup.visible;
+        const prevShadowVisible = shadowCatcher?.visible ?? false;
+        edgeGroup.visible = true;
+        if (shadowCatcher)
+            shadowCatcher.visible = true;
         target.resetState();
         for (const transparent of [false, true]) {
             sample.transparent = transparent;
@@ -69,9 +249,37 @@ export function createMap3d(options) {
         }
         sample.transparent = opacity < 1;
         sample.needsUpdate = true;
+        edgeGroup.visible = false;
+        if (shadowCatcher)
+            shadowCatcher.visible = false;
         scene.overrideMaterial = depthOnly;
         target.compile(scene, camera);
         scene.overrideMaterial = null;
+        edgeGroup.visible = prevEdgeVisible;
+        if (shadowCatcher)
+            shadowCatcher.visible = prevShadowVisible;
+    }
+    function bakeShadows(gl) {
+        if (!renderer || !shadowDirty || !buildings.length)
+            return;
+        shadowDirty = false;
+        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const prevViewport = gl.getParameter(gl.VIEWPORT);
+        const prevScissorTest = gl.isEnabled(gl.SCISSOR_TEST);
+        const prevScissorBox = gl.getParameter(gl.SCISSOR_BOX);
+        renderer.resetState();
+        sun.updateMatrixWorld();
+        sun.target.updateMatrixWorld();
+        renderer.shadowMap.needsUpdate = true;
+        renderer.shadowMap.render([sun], scene, camera);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
+        if (prevScissorTest)
+            gl.enable(gl.SCISSOR_TEST);
+        else
+            gl.disable(gl.SCISSOR_TEST);
+        renderer.resetState();
     }
     const layer = {
         id: LAYER_ID,
@@ -81,28 +289,59 @@ export function createMap3d(options) {
             try {
                 renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl, antialias: true });
                 renderer.autoClear = false;
+                renderer.shadowMap.enabled = true;
+                renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+                renderer.shadowMap.autoUpdate = false;
+                renderer.shadowMap.needsUpdate = false;
             }
             catch (error) {
                 console.error('3D buildings need WebGL 2', error);
             }
         },
-        render(_gl, args) {
-            if (renderer && needsWarmUp && buildings.length)
+        render(gl, args) {
+            if (renderer && needsWarmUp && buildings.length) {
                 warmUp(renderer);
+                bakeShadows(gl);
+            }
+            else if (renderer && shadowDirty && buildings.length) {
+                bakeShadows(gl);
+            }
             if (!renderer || !origin || opacity <= 0.001)
                 return;
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix).multiply(modelMatrix);
             camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+            const e = camera.projectionMatrixInverse.elements;
+            if (Math.abs(e[11]) > 1e-12)
+                uCameraPos.value.set(e[8] / e[11], e[9] / e[11], e[10] / e[11]);
             haveMatrix = true;
             renderer.resetState();
             if (opacity < 1) {
+                edgeGroup.visible = false;
+                if (shadowCatcher)
+                    shadowCatcher.visible = false;
                 scene.overrideMaterial = depthOnly;
                 renderer.render(scene, camera);
                 scene.overrideMaterial = null;
+                edgeGroup.visible = true;
+                if (shadowCatcher)
+                    shadowCatcher.visible = true;
             }
             renderer.render(scene, camera);
         },
-        onRemove() { renderer?.dispose(); }
+        onRemove() {
+            for (const { mesh, material } of buildings) {
+                mesh.geometry.dispose();
+                material.dispose();
+            }
+            for (const child of edgeGroup.children)
+                child.geometry.dispose();
+            edgeMaterial.dispose();
+            shadowCatcher?.geometry.dispose();
+            shadowMaterial.dispose();
+            depthOnly.dispose();
+            sun.shadow.map?.dispose();
+            renderer?.dispose();
+        }
     };
     const toModel = (lng, lat) => {
         const point = maplibregl.MercatorCoordinate.fromLngLat([lng, lat], 0);
@@ -112,6 +351,63 @@ export function createMap3d(options) {
         const lngLat = new maplibregl.MercatorCoordinate(origin.x + x * metre, origin.y - y * metre, 0).toLngLat();
         return { lat: lngLat.lat, lng: lngLat.lng };
     };
+    function fitSunShadows(campusBox) {
+        const center = campusBox.getCenter(new THREE.Vector3());
+        const size = campusBox.getSize(new THREE.Vector3());
+        const dist = 0.5 * size.length() * 2.5 + 300;
+        sun.target.position.set(center.x, center.y, 0);
+        sun.target.updateMatrixWorld();
+        sun.position.set(center.x, center.y, 0).addScaledVector(SUN_DIR, dist);
+        sun.updateMatrixWorld();
+        const shadowCam = sun.shadow.camera;
+        shadowCam.position.copy(sun.position);
+        shadowCam.lookAt(sun.target.position);
+        shadowCam.updateMatrixWorld();
+        shadowCam.matrixWorldInverse.copy(shadowCam.matrixWorld).invert();
+        let minX = Infinity, maxX = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+        let minZ = Infinity, maxZ = -Infinity;
+        const corner = new THREE.Vector3();
+        for (let ix = 0; ix < 2; ix++) {
+            for (let iy = 0; iy < 2; iy++) {
+                for (let iz = 0; iz < 2; iz++) {
+                    corner.set(ix ? campusBox.max.x : campusBox.min.x, iy ? campusBox.max.y : campusBox.min.y, iz ? campusBox.max.z : campusBox.min.z).applyMatrix4(shadowCam.matrixWorldInverse);
+                    if (corner.x < minX)
+                        minX = corner.x;
+                    if (corner.x > maxX)
+                        maxX = corner.x;
+                    if (corner.y < minY)
+                        minY = corner.y;
+                    if (corner.y > maxY)
+                        maxY = corner.y;
+                    if (corner.z < minZ)
+                        minZ = corner.z;
+                    if (corner.z > maxZ)
+                        maxZ = corner.z;
+                }
+            }
+        }
+        shadowCam.left = minX - 25;
+        shadowCam.right = maxX + 25;
+        shadowCam.bottom = minY - 25;
+        shadowCam.top = maxY + 25;
+        shadowCam.near = Math.max(1, -maxZ - 40);
+        shadowCam.far = -minZ + 40;
+        shadowCam.updateProjectionMatrix();
+        shadowCatcher?.geometry.dispose();
+        if (shadowCatcher)
+            scene.remove(shadowCatcher);
+        shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(size.x + 240, size.y + 240), shadowMaterial);
+        shadowCatcher.position.set(center.x, center.y, 0.02);
+        shadowCatcher.receiveShadow = true;
+        shadowCatcher.castShadow = false;
+        shadowCatcher.renderOrder = 1;
+        shadowCatcher.matrixAutoUpdate = false;
+        shadowCatcher.updateMatrix();
+        shadowCatcher.updateMatrixWorld(true);
+        scene.add(shadowCatcher);
+        shadowDirty = true;
+    }
     function addBuildings(raw) {
         const data = parseCampusBuildings(raw, message => console.warn(message));
         origin = maplibregl.MercatorCoordinate.fromLngLat(data.origin, 0);
@@ -119,18 +415,39 @@ export function createMap3d(options) {
         // Mercator y points south; flipping it here keeps the meshes in
         // east/north/up metres and the overall transform right-handed.
         modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
+        const campusBox = new THREE.Box3();
         for (const item of data.buildings) {
             const geometry = new THREE.BufferGeometry();
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
-            geometry.computeVertexNormals(); // non-indexed: one flat normal per face
+            geometry.setAttribute('normal', new THREE.BufferAttribute(computeSmoothNormals(item.positions, 30), 3));
+            geometry.setAttribute('aAo', new THREE.BufferAttribute(item.ao, 1, true));
             geometry.computeBoundingSphere();
+            geometry.computeBoundingBox();
+            if (geometry.boundingBox)
+                campusBox.union(geometry.boundingBox);
             const key = normalizeName(item.name);
-            const material = new THREE.MeshLambertMaterial({ color: COLORS.base, side: THREE.DoubleSide });
+            const uniforms = {
+                uRoofColor: { value: new THREE.Color(ROOF_COLORS.base) },
+                uBuildingHeight: { value: item.height },
+                uLevels: { value: item.levels },
+                uCategory: { value: CATEGORY_INDEX[item.category] ?? 0 },
+                uStateTintStrength: { value: 0.46 }
+            };
+            const material = createBuildingMaterial(uCameraPos, uniforms);
             const mesh = new THREE.Mesh(geometry, material);
             mesh.matrixAutoUpdate = false;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
             scene.add(mesh);
-            buildings.push({ data: item, mesh, material, indoor: Boolean(key) && indoorKeys.has(key), key });
+            const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
+            edges.matrixAutoUpdate = false;
+            edges.castShadow = false;
+            edges.receiveShadow = false;
+            edgeGroup.add(edges);
+            buildings.push({ data: item, mesh, material, uniforms, indoor: Boolean(key) && indoorKeys.has(key), key });
         }
+        if (!campusBox.isEmpty())
+            fitSunShadows(campusBox);
         setOpacity(opacity);
         applyColours();
         // Data that arrives after the tilt-in still fades in.
@@ -150,6 +467,12 @@ export function createMap3d(options) {
             }
             material.opacity = opacity;
         }
+        const visible = opacity > 0.001;
+        edgeMaterial.opacity = EDGE_OPACITY * opacity;
+        edgeGroup.visible = visible;
+        shadowMaterial.opacity = SHADOW_OPACITY * opacity;
+        if (shadowCatcher)
+            shadowCatcher.visible = visible;
         applyOutlineOpacity();
         map.triggerRepaint();
     }
@@ -244,10 +567,14 @@ export function createMap3d(options) {
     function applyColours() {
         const start = resolve(targets.start), end = resolve(targets.end);
         for (const building of buildings) {
-            const colour = building === end ? COLORS.end : building === start ? COLORS.start
-                : building.indoor ? COLORS.indoor : COLORS.base;
-            building.material.color.set(colour);
+            const state = building === end ? 'end'
+                : building === start ? 'start'
+                    : building.indoor ? 'indoor'
+                        : 'base';
+            building.material.color.set(COLORS[state]);
             building.material.emissive.setHex(building === hovered ? HOVER_EMISSIVE : 0);
+            building.uniforms.uRoofColor.value.set(ROOF_COLORS[state]);
+            building.uniforms.uStateTintStrength.value = (state === 'start' || state === 'end') ? 0.30 : 0.46;
         }
         map.triggerRepaint();
     }

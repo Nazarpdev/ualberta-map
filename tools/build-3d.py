@@ -34,13 +34,17 @@ The city meshes' bases follow the terrain, so a building's lowest vertex can
 sit a few metres below parts of its walls.
 
 Output MapApp/wwwroot/3d/campus-buildings.json (compact JSON):
-  {version: 1, source, origin: [lon, lat],
-   buildings: [{id: outline @id, name, center: [lon, lat], height, positions}]}
+  {version: 2, source, origin: [lon, lat],
+   buildings: [{id: outline @id, name, center: [lon, lat], height, levels,
+                category, positions, ao}]}
 positions is a base64 little-endian Float32Array of a flat, non-indexed
 triangle list (x, y, z per vertex, 9 floats per triangle) in metres:
 x east and y north of origin, as Web-Mercator metre deltas scaled by
 cos(origin latitude) so they line up with MapLibre's mercator basemap, and z
 up from the building's ground (its lowest vertex). height is the max z.
+Outward CCW winding is normalized for all GDB meshes, unmatched campus
+outlines are extruded as fallback buildings, and ao is a base64 Uint8Array
+(1 byte per vertex, 3 * triangles bytes) of baked vertex ambient occlusion.
 """
 import argparse
 import base64
@@ -48,7 +52,9 @@ import glob
 import json
 import math
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +67,11 @@ MARGIN_DEG = 0.001     # clip box margin around the campus outlines (~70-110 m)
 MIN_SHARE = 0.4        # overlap needed, as a share of the mesh or outline footprint
 MIN_TRI_AREA = 1e-4    # m^2; smaller triangles (after cm rounding) are degenerate
 WALL_PROBE = 1.0       # m; how far inside a wall to look when splitting a mesh
+AO_RAYS = 16           # cosine-weighted hemisphere samples per unique vertex
+AO_MAX_DIST = 28.0     # m; max occlusion ray distance
+AO_OFFSET = 0.08       # m; ray origin offset along vertex normal
+AO_T_MIN = 0.05        # m; min ray hit distance to avoid self-intersection
+AO_CREASE_DEG = 30.0   # deg; crease angle threshold for vertex normal smoothing
 R = 6378137.0
 
 
@@ -175,6 +186,320 @@ def split_mesh(tri, outlines):
     return [np.concatenate(parts) for parts in out]
 
 
+def parse_first_float(val, positive_only=False):
+    """Extract the first float (or first positive float) from a tag value."""
+    if val is None:
+        return None
+    for m in re.finditer(r'[-+]?\d*\.?\d+', str(val)):
+        v = float(m.group())
+        if not positive_only or v > 0:
+            return v
+    return None
+
+
+def fallback_height(props):
+    """Estimate height (m) for an unmatched campus outline from its OSM tags."""
+    h = parse_first_float(props.get('height'), positive_only=True)
+    if h is not None:
+        return min(120.0, max(2.5, h))
+    lv = parse_first_float(props.get('building:levels'), positive_only=True)
+    if lv is not None:
+        return min(120.0, max(3.0, lv * 3.8))
+    btype = (props.get('building') or '').lower()
+    amenity = (props.get('amenity') or '').lower()
+    if btype in ('university', 'hospital', 'commercial', 'industrial', 'sports_hall', 'theatre', 'parking') or amenity == 'parking':
+        return 12.0
+    if btype in ('dormitory', 'apartments'):
+        return 14.0
+    if btype in ('residential', 'house', 'kindergarten'):
+        return 7.0
+    if btype in ('retail', 'service', 'train_station', 'bridge'):
+        return 6.0
+    if btype in ('roof', 'shelter', 'shed', 'garage') or amenity == 'shelter':
+        return 4.0
+    return 9.0
+
+
+def building_levels(props, height):
+    """Extract integer floor count >= 1 from building:levels or building height."""
+    lv = parse_first_float(props.get('building:levels'), positive_only=True)
+    if lv is not None:
+        return max(1, int(round(lv)))
+    return max(1, int(round(height / 3.8)))
+
+
+def building_category(props):
+    """Classify building into rendering style category from OSM tags."""
+    btype = (props.get('building') or '').lower()
+    amenity = (props.get('amenity') or '').lower()
+    if props.get('historic') or (props.get('building:material') or '').lower() == 'brick':
+        return 'historic'
+    if btype == 'parking' or amenity == 'parking':
+        return 'parking'
+    if btype in ('dormitory', 'apartments', 'residential', 'house'):
+        return 'residential'
+    if btype in ('university', 'hospital', 'commercial', 'retail', 'theatre', 'sports_hall', 'train_station'):
+        return 'modern'
+    return 'default'
+
+
+def iter_polygons(geom, min_area=1.0):
+    """Yield Polygon parts of a shapely geometry whose area >= min_area."""
+    import shapely
+    for part in shapely.get_parts(geom):
+        if isinstance(part, shapely.Polygon):
+            if part.area >= min_area:
+                yield part
+        elif not part.is_empty:
+            yield from iter_polygons(part, min_area)
+
+
+def extrude_outline(geom_tm, height):
+    """Extrude a 3TM outline geometry from z=0 to z=height as outward CCW triangles."""
+    import numpy as np
+    import shapely
+    from shapely.geometry.polygon import orient
+    tris = []
+    for raw_poly in iter_polygons(geom_tm, min_area=1.0):
+        simp = raw_poly.simplify(0.05, preserve_topology=True).buffer(0)
+        for poly in iter_polygons(simp, min_area=1.0):
+            poly = orient(poly, sign=1.0)
+            cdt = shapely.constrained_delaunay_triangles(poly)
+            for piece in shapely.get_parts(cdt):
+                if not isinstance(piece, shapely.Polygon) or piece.area < MIN_TRI_AREA:
+                    continue
+                if not poly.covers(piece.representative_point()):
+                    continue
+                xy = np.asarray(piece.exterior.coords[:3], dtype=np.float64)
+                area2 = (xy[1, 0] - xy[0, 0]) * (xy[2, 1] - xy[0, 1]) - (xy[1, 1] - xy[0, 1]) * (xy[2, 0] - xy[0, 0])
+                if abs(area2) < 2.0 * MIN_TRI_AREA:
+                    continue
+                if area2 < 0:
+                    xy = xy[::-1]
+                tris.append((
+                    xy[0, 0], xy[0, 1], height,
+                    xy[1, 0], xy[1, 1], height,
+                    xy[2, 0], xy[2, 1], height,
+                ))
+            for ring in (poly.exterior, *poly.interiors):
+                if ring.is_empty:
+                    continue
+                coords = np.asarray(ring.coords, dtype=np.float64)
+                if len(coords) < 4:
+                    continue
+                for k in range(len(coords) - 1):
+                    x0, y0 = coords[k, 0], coords[k, 1]
+                    x1, y1 = coords[k + 1, 0], coords[k + 1, 1]
+                    if math.hypot(x1 - x0, y1 - y0) < 0.02:
+                        continue
+                    tris.append((x0, y0, 0.0, x1, y1, 0.0, x1, y1, height))
+                    tris.append((x0, y0, 0.0, x1, y1, height, x0, y0, height))
+    if not tris:
+        return np.empty((0, 9), dtype=np.float64)
+    return np.array(tris, dtype=np.float64)
+
+
+def _fibonacci_hemisphere(n=AO_RAYS):
+    """Return n deterministic cosine-weighted hemisphere unit vectors in tangent space (+Z up)."""
+    import numpy as np
+    ga = math.pi * (3.0 - math.sqrt(5.0))
+    k = np.arange(n, dtype=np.float64)
+    u = (k + 0.5) / n
+    r = np.sqrt(u)
+    z = np.sqrt(1.0 - u)
+    phi = k * ga
+    return np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=1).astype(np.float32)
+
+
+def crease_smoothed_normals(local, crease_deg=AO_CREASE_DEG):
+    """Compute area-weighted vertex normals smoothed across edges within crease_deg."""
+    import numpy as np
+    pts = local.astype(np.float64)
+    raw_cross = np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0])
+    norms = np.linalg.norm(raw_cross, axis=1, keepdims=True)
+    face_n = raw_cross / np.maximum(norms, 1e-12)
+    pos_cm = np.round(pts.reshape(-1, 3) * 100.0).astype(np.int32)
+    _, inv, counts = np.unique(pos_cm, axis=0, return_inverse=True, return_counts=True)
+    order = np.argsort(inv, kind='mergesort')
+    u_id = inv[order]
+    tri_idx = order // 3
+    fn = face_n[tri_idx]
+    rc = raw_cross[tri_idx]
+    accum = rc.copy()
+    max_deg = int(counts.max())
+    if max_deg > 1:
+        cos_thresh = math.cos(math.radians(crease_deg))
+        starts = np.flatnonzero(np.r_[True, u_id[1:] != u_id[:-1]])
+        grp_counts = np.repeat(counts, counts)
+        pos_in_grp = np.arange(len(order)) - np.repeat(starts, counts)
+        for d in range(1, max_deg):
+            idx = np.flatnonzero(pos_in_grp + d < grp_counts)
+            if len(idx) == 0:
+                break
+            j = idx + d
+            match = np.einsum('ij,ij->i', fn[idx], fn[j]) >= cos_thresh
+            if np.any(match):
+                im, jm = idx[match], j[match]
+                accum[im] += rc[jm]
+                accum[jm] += rc[im]
+    smooth = np.empty_like(accum)
+    smooth[order] = accum
+    snorm = np.linalg.norm(smooth, axis=1, keepdims=True)
+    return (smooth / np.maximum(snorm, 1e-12)).astype(np.float32)
+
+
+def _build_ray_dirs(normals, hemi_dirs):
+    """Rotate tangent-space hemisphere directions (R, 3) onto each vertex normal (V, 3)."""
+    import numpy as np
+    up = np.where(np.abs(normals[:, 2:3]) < 0.99, np.array([[0.0, 0.0, 1.0]], dtype=np.float32),
+                  np.array([[1.0, 0.0, 0.0]], dtype=np.float32))
+    t = np.cross(up, normals)
+    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-12)
+    b = np.cross(normals, t)
+    return (t[:, None, :] * hemi_dirs[None, :, 0:1]
+            + b[:, None, :] * hemi_dirs[None, :, 1:2]
+            + normals[:, None, :] * hemi_dirs[None, :, 2:3])
+
+
+def _group_triangles_spatial(tris, group_size=32):
+    """Sort triangles spatially and pack into groups of group_size with tight AABBs."""
+    import numpy as np
+    m = len(tris)
+    centers = tris.mean(axis=1)
+    gx = np.floor(centers[:, 0] / 8.0).astype(np.int64)
+    gy = np.floor(centers[:, 1] / 8.0).astype(np.int64)
+    gz = np.floor(centers[:, 2] / 8.0).astype(np.int64)
+    # Interleave/lexicographic spatial key so nearby triangles stay in the same group
+    order = np.lexsort((centers[:, 2], centers[:, 1], centers[:, 0], gz, gy, gx))
+    tris_s = tris[order]
+    n_groups = (m + group_size - 1) // group_size
+    padded_m = n_groups * group_size
+    tri_pad = np.zeros((padded_m, 3, 3), dtype=np.float32)
+    tri_pad[:m] = tris_s
+    valid = np.zeros(padded_m, dtype=bool)
+    valid[:m] = True
+    # Compute tight group AABBs ignoring padded dummy triangles
+    tri_min = np.where(valid[:, None], tri_pad.min(axis=1), np.inf).reshape(n_groups, group_size, 3)
+    tri_max = np.where(valid[:, None], tri_pad.max(axis=1), -np.inf).reshape(n_groups, group_size, 3)
+    g_min = tri_min.min(axis=1).astype(np.float32)
+    g_max = tri_max.max(axis=1).astype(np.float32)
+    v0 = tri_pad[:, 0]
+    e1 = tri_pad[:, 1] - v0
+    e2 = tri_pad[:, 2] - v0
+    return v0, e1, e2, g_min, g_max
+
+
+def bake_ao(buildings, max_dist=AO_MAX_DIST):
+    """Bake deterministic 16-ray cosine-weighted ambient occlusion into each building."""
+    import numpy as np
+    hemi_dirs = _fibonacci_hemisphere(AO_RAYS)
+    bboxes = np.array([[b['local'][:, :, 0].min(), b['local'][:, :, 1].min(),
+                        b['local'][:, :, 0].max(), b['local'][:, :, 1].max()]
+                       for b in buildings], dtype=np.float32)
+    all_tris = [b['local'].astype(np.float32) for b in buildings]
+    total_verts = 0
+    unique_verts = 0
+    all_ao_vals = []
+    group_size = 32
+    ray_chunk = 4096
+    pair_chunk = 2_000_000
+
+    for bi, b in enumerate(buildings):
+        local = all_tris[bi]
+        n_tris = len(local)
+        total_verts += n_tris * 3
+        smooth_n = crease_smoothed_normals(local)
+        pts_flat = local.reshape(-1, 3)
+        pos_cm = np.round(pts_flat * 100.0).astype(np.int32)
+        norm_q = np.round(smooth_n * 20.0).astype(np.int32)
+        keys = np.hstack([pos_cm, norm_q])
+        _, first_idx, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        unique_verts += len(first_idx)
+
+        pos_u = pts_flat[first_idx]
+        norm_u = smooth_n[first_idx]
+        orig_u = pos_u + AO_OFFSET * norm_u
+        dirs_u = _build_ray_dirs(norm_u, hemi_dirs)
+        r_orig = np.repeat(orig_u, AO_RAYS, axis=0)
+        r_dir = dirs_u.reshape(-1, 3)
+        n_rays = len(r_orig)
+
+        # Analytical ground plane z = 0
+        down = r_dir[:, 2] < -1e-4
+        t_g = np.full(n_rays, max_dist, dtype=np.float32)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            tg_cand = -r_orig[down, 2] / r_dir[down, 2]
+        tg_cand = np.where((tg_cand >= 0.0) & (tg_cand < max_dist), tg_cand, max_dist)
+        t_g[down] = tg_cand
+        t_hit = t_g.copy()
+
+        # Select nearby occluder buildings within max_dist in XY
+        bx0, by0, bx1, by1 = bboxes[bi]
+        near = np.flatnonzero((bboxes[:, 2] >= bx0 - max_dist) & (bboxes[:, 0] <= bx1 + max_dist) &
+                              (bboxes[:, 3] >= by0 - max_dist) & (bboxes[:, 1] <= by1 + max_dist))
+        occ_tris = np.concatenate([all_tris[nj] for nj in near], axis=0)
+        v0, e1, e2, g_min, g_max = _group_triangles_spatial(occ_tris, group_size=group_size)
+        g_offsets = np.arange(group_size, dtype=np.int32)
+
+        for r0 in range(0, n_rays, ray_chunk):
+            r1 = min(r0 + ray_chunk, n_rays)
+            ro = r_orig[r0:r1]
+            rd = r_dir[r0:r1]
+            rmax = t_hit[r0:r1]
+            active = rmax > AO_T_MIN
+            if not np.any(active):
+                continue
+            inv_d = 1.0 / np.where(np.abs(rd) > 1e-8, rd, np.where(rd >= 0.0, 1e-8, -1e-8))
+            t0 = (g_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+            t1 = (g_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+            tmin = np.maximum(AO_T_MIN, np.minimum(t0, t1).max(axis=2))
+            tmax = np.minimum(rmax[:, None], np.maximum(t0, t1).min(axis=2))
+            hit_r, hit_g = np.nonzero((tmin <= tmax) & active[:, None])
+            if len(hit_r) == 0:
+                continue
+
+            max_groups_per_step = max(1, pair_chunk // group_size)
+            for s0 in range(0, len(hit_r), max_groups_per_step):
+                s1 = min(s0 + max_groups_per_step, len(hit_r))
+                rg = np.repeat(hit_r[s0:s1], group_size)
+                tg = (hit_g[s0:s1, None] * group_size + g_offsets[None, :]).ravel()
+                pvec = np.cross(rd[rg], e2[tg])
+                det = (e1[tg] * pvec).sum(axis=1)
+                ok = np.abs(det) > 1e-7
+                if not np.any(ok):
+                    continue
+                rg, tg, pvec, det = rg[ok], tg[ok], pvec[ok], det[ok]
+                inv_det = 1.0 / det
+                tvec = ro[rg] - v0[tg]
+                u = (tvec * pvec).sum(axis=1) * inv_det
+                ok = (u >= -1e-5) & (u <= 1.0 + 1e-5)
+                if not np.any(ok):
+                    continue
+                rg, tg, tvec, inv_det, u = rg[ok], tg[ok], tvec[ok], inv_det[ok], u[ok]
+                qvec = np.cross(tvec, e1[tg])
+                v = (rd[rg] * qvec).sum(axis=1) * inv_det
+                ok = (v >= -1e-5) & (u + v <= 1.0 + 1e-5)
+                if not np.any(ok):
+                    continue
+                rg, tg, qvec, inv_det = rg[ok], tg[ok], qvec[ok], inv_det[ok]
+                t = (e2[tg] * qvec).sum(axis=1) * inv_det
+                ok = (t >= AO_T_MIN) & (t < rmax[rg])
+                if np.any(ok):
+                    np.minimum.at(t_hit[r0:r1], rg[ok], t[ok])
+
+        t_mat = t_hit.reshape(len(first_idx), AO_RAYS)
+        occ = np.where(t_mat < max_dist, (1.0 - t_mat / max_dist) ** 1.5, 0.0)
+        ao_u = np.clip(1.0 - occ.mean(axis=1), 0.0, 1.0)
+        ao_u_u8 = np.round(ao_u * 255.0).astype(np.uint8)
+        ao_corners = ao_u_u8[inv]
+        assert len(ao_corners) == n_tris * 3, f'AO byte count mismatch for {b["id"]}'
+        b['ao'] = base64.b64encode(ao_corners.tobytes()).decode('ascii')
+        b['ao_mean'] = float(ao_corners.mean())
+        all_ao_vals.append(ao_corners)
+
+    return total_verts, unique_verts, np.concatenate(all_ao_vals) if all_ao_vals else np.empty(0, dtype=np.uint8)
+
+
 def main():
     ensure_gdal()
     import numpy as np
@@ -189,6 +514,7 @@ def main():
     parser.add_argument('--gdb', type=Path, default=DEFAULT_GDB)
     parser.add_argument('--report', action='store_true', help='print per-building diagnostics')
     args = parser.parse_args()
+    t_start = time.perf_counter()
 
     ds = ogr.Open(str(args.gdb))
     if ds is None:
@@ -258,6 +584,10 @@ def main():
         zmin = tri[:, 2::3].min()
         if base is not None:
             base_offsets.append(zmin - base)
+        pts_vol = tri.reshape(-1, 3, 3)
+        p_vol = pts_vol - pts_vol.mean(axis=(0, 1))
+        vol = np.sum(np.einsum('ij,ij->i', p_vol[:, 0], np.cross(p_vol[:, 1], p_vol[:, 2]))) / 6.0
+        invert = vol < 0
         owners = [best] + [i for i, v in overlaps.items() if i != best and v >= MIN_SHARE * shapes[i].area]
         if len(owners) == 1:
             pieces = {best: tri}
@@ -266,6 +596,8 @@ def main():
             pieces = {i: piece for i, piece in pieces.items() if len(piece)}
             split.append((feature.GetField('PRESEG_FID'), [outlines[i]['properties'].get('name') or outlines[i]['properties']['@id'] for i in pieces]))
         for i, piece in pieces.items():
+            if invert:
+                piece = piece.reshape(-1, 3, 3)[:, [0, 2, 1], :].reshape(-1, 9)
             groups.setdefault(i, []).append(piece)
             footprints.setdefault(i, []).append(footprint.intersection(shapes[i]) if len(pieces) > 1 else footprint)
 
@@ -284,45 +616,104 @@ def main():
         clon, clat = to_wgs.TransformPoint(center.x, center.y)[:2]
         props = outlines[i]['properties']
         buildings.append(dict(id=props['@id'], name=props.get('name') or None, center=[round(clon, 6), round(clat, 6)],
-                              lonlat=lonlat, z=pts[:, 2] - pts[:, 2].min(), meshes=len(parts)))
+                              lonlat=lonlat, z=pts[:, 2] - pts[:, 2].min(), meshes=len(parts),
+                              fallback=False, props=props))
+
+    matched = set(groups)
+    unmatched_indices = [i for i in targets if i not in matched]
+    skipped_unmatched = []
+    for i in unmatched_indices:
+        props = outlines[i]['properties']
+        fb_h = fallback_height(props)
+        tri = extrude_outline(shapes[i], fb_h)
+        if not len(tri):
+            skipped_unmatched.append(props)
+            continue
+        pts = tri.reshape(-1, 3)
+        lonlat = np.array(to_wgs.TransformPoints(pts[:, :2].tolist()))[:, :2]
+        center = shapes[i].centroid
+        clon, clat = to_wgs.TransformPoint(center.x, center.y)[:2]
+        buildings.append(dict(id=props['@id'], name=props.get('name') or None, center=[round(clon, 6), round(clat, 6)],
+                              lonlat=lonlat, z=pts[:, 2] - pts[:, 2].min(), meshes=0,
+                              fallback=True, props=props))
+
     allpts = np.concatenate([b['lonlat'] for b in buildings])
     origin = [round(float(v), 6) for v in (allpts.min(axis=0) + allpts.max(axis=0)) / 2]
     o_merc = merc(np.array([origin]))[0]
     scale = math.cos(math.radians(origin[1]))
 
     triangles = 0
+    roof_flips = 0
+    valid_buildings = []
     for b in buildings:
+        props = b.pop('props')
         xy = (merc(b.pop('lonlat')) - o_merc) * scale
         local = np.round(np.column_stack([xy, b.pop('z')]), 2).reshape(-1, 3, 3)
         cross = np.cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
-        local = local[0.5 * np.linalg.norm(cross, axis=1) >= MIN_TRI_AREA]
-        b['height'] = round(float(local[:, :, 2].max()), 2)
+        norm = np.linalg.norm(cross, axis=1)
+        keep = 0.5 * norm >= MIN_TRI_AREA
+        local, cross, norm = local[keep], cross[keep], norm[keep]
+        if not len(local):
+            continue
+        h_local = float(local[:, :, 2].max())
+        if not b['fallback']:
+            roof = (np.abs(cross[:, 2]) > 0.65 * norm) & (local[:, :, 2].mean(axis=1) > 0.5 * h_local)
+            if roof.any() and cross[roof, 2].sum() < 0:
+                local = local[:, [0, 2, 1], :]
+                roof_flips += 1
+        b['local'] = local
+        b['height'] = round(h_local, 2)
+        b['levels'] = building_levels(props, b['height'])
+        b['category'] = building_category(props)
         b['positions'] = base64.b64encode(local.astype('<f4').tobytes()).decode('ascii')
         b['triangles'] = len(local)
         triangles += len(local)
+        valid_buildings.append(b)
+    buildings = valid_buildings
     buildings.sort(key=lambda b: b['id'])
 
+    t_ao0 = time.perf_counter()
+    total_verts, unique_verts, ao_all = bake_ao(buildings)
+    t_ao = time.perf_counter() - t_ao0
+    for b in buildings:
+        b.pop('local')
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    keys = ('id', 'name', 'center', 'height', 'positions')
-    data = dict(version=1, source=SOURCE, origin=origin, buildings=[{k: b[k] for k in keys} for b in buildings])
+    keys = ('id', 'name', 'center', 'height', 'levels', 'category', 'positions', 'ao')
+    data = dict(version=2, source=SOURCE, origin=origin, buildings=[{k: b[k] for k in keys} for b in buildings])
     OUT.write_text(json.dumps(data, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
 
     # --- Report ----------------------------------------------------------------------
-    matched = set(groups)
-    unmatched = [outlines[i]['properties'] for i in targets if i not in matched]
-    print(f'Read {total} meshes in the campus box; kept {total - len(dropped)} in {len(buildings)} buildings, dropped {len(dropped)}.')
-    print(f'Wrote {triangles} triangles, {OUT.stat().st_size / 1e6:.2f} MB to {OUT.relative_to(ROOT)}')
+    gdb_count = sum(1 for b in buildings if not b['fallback'])
+    fb_count = sum(1 for b in buildings if b['fallback'])
+    elapsed = time.perf_counter() - t_start
+    print(f'Read {total} meshes in the campus box; kept {total - len(dropped)} in {gdb_count} GDB buildings, '
+          f'extruded {fb_count} fallback buildings ({len(buildings)} total), dropped {len(dropped)} meshes.')
+    print(f'Wrote {triangles} triangles, {OUT.stat().st_size / 1e6:.2f} MB to {OUT.relative_to(ROOT)} in {elapsed:.2f}s.')
+    if roof_flips:
+        print(f'Roof safeguard flipped winding on {roof_flips} GDB building(s).')
+    if len(ao_all):
+        print(f'AO bake: {t_ao:.2f}s ({unique_verts} unique / {total_verts} corner verts, '
+              f'min={int(ao_all.min())}, p10={int(np.percentile(ao_all, 10))}, '
+              f'median={int(np.median(ao_all))}, mean={ao_all.mean():.1f}, max={int(ao_all.max())}).')
     if base_offsets:
         off = np.array(base_offsets)
         print(f'min Z - BASEELEV: median {np.median(off):.2f} m, range {off.min():.2f}..{off.max():.2f} m, '
               f'{np.mean(np.abs(off) < 0.05) * 100:.0f}% within 5 cm')
     print(f'{len(nested)} outlines inside another outline (merged into it): '
           + '; '.join(outlines[i]['properties'].get('name') or outlines[i]['properties']['@id'] for i in sorted(nested)))
-    print(f'{len(unmatched)} outlines without a mesh: '
-          + '; '.join(f"{p.get('name') or '(unnamed)'} [{p['@id']}, {p.get('building')}]" for p in unmatched))
+    print(f'{fb_count} unmatched outlines extruded as fallbacks: '
+          + '; '.join(f"{outlines[i]['properties'].get('name') or '(unnamed)'} "
+                      f"[{outlines[i]['properties']['@id']}, {outlines[i]['properties'].get('building')}]"
+                      for i in unmatched_indices))
+    if skipped_unmatched:
+        print(f'{len(skipped_unmatched)} degenerate unmatched outlines skipped: '
+              + '; '.join(f"{p.get('name') or '(unnamed)'} [{p['@id']}]" for p in skipped_unmatched))
     if args.report:
         for b in sorted(buildings, key=lambda b: -b['height']):
-            print(f"  {b['height']:6.2f} m  {b['meshes']:3d} meshes {b['triangles']:5d} tris  {b['id']:<18} {b['name']}")
+            tag = ' [fallback]' if b['fallback'] else ''
+            print(f"  {b['height']:6.2f} m  {b['levels']:2d}F  {b['category']:<11} {b['meshes']:3d} meshes "
+                  f"{b['triangles']:5d} tris  ao={b['ao_mean']:5.1f}  {b['id']:<18} {b['name']}{tag}")
         print('Meshes split between outlines (PRESEG_FID, outlines):', split)
 
 
