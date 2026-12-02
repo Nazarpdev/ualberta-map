@@ -34,6 +34,11 @@ export interface CampusTreesLayer {
     readonly count: number;
     readonly triangleCount: number;
     setOpacity(opacity: number): void;
+    /** Cull off-screen tree cells and archetype buckets against the current camera frustum.
+     *  Returns true if at least one tree or ground shadow is visible. */
+    updateFrustum(frustum: THREE.Frustum): boolean;
+    /** Re-enable all tree meshes (e.g. for shader warm-up). */
+    resetCulling(): void;
     /** Update tree base Z coordinates (and ground shadow slope tilt) from a ground-elevation
      *  sampler (metres ASL, or null when flat). Skips already-resolved trees unless `force` is true. */
     syncElevations(
@@ -563,8 +568,15 @@ function createGroundShadowTexture(): THREE.DataTexture {
     return texture;
 }
 
+interface TreeCullCell {
+    records: TreeInstanceRecord[];
+    sphere: THREE.Sphere;
+    dirty: boolean;
+}
+
 interface TreeInstanceRecord {
     tree: CampusTree;
+    archetypeIndex: number;
     shadowIndex: number;
     x: number;
     y: number;
@@ -577,6 +589,41 @@ interface TreeInstanceRecord {
     shadowScale: THREE.Vector3;
     shadowYawQuat: THREE.Quaternion;
     shadowTiltQuat: THREE.Quaternion;
+    cullOffsetX: number;
+    cullOffsetY: number;
+    cullOffsetZ: number;
+    cullRadius: number;
+    cell: TreeCullCell | null;
+}
+
+const TREE_CULL_CELL_SIZE = 100; // metres per spatial frustum-cull cell
+
+function updateCullCellSphere(cell: TreeCullCell): void {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const rec of cell.records) {
+        const cx = rec.x + rec.cullOffsetX;
+        const cy = rec.y + rec.cullOffsetY;
+        const cz = rec.z + rec.cullOffsetZ;
+        const r = rec.cullRadius;
+        if (cx - r < minX) minX = cx - r;
+        if (cy - r < minY) minY = cy - r;
+        if (cz - r < minZ) minZ = cz - r;
+        if (cx + r > maxX) maxX = cx + r;
+        if (cy + r > maxY) maxY = cy + r;
+        if (cz + r > maxZ) maxZ = cz + r;
+    }
+    if (!Number.isFinite(minX)) {
+        cell.sphere.center.set(0, 0, 0);
+        cell.sphere.radius = 0;
+    } else {
+        const mx = (minX + maxX) * 0.5;
+        const my = (minY + maxY) * 0.5;
+        const mz = (minZ + maxZ) * 0.5;
+        cell.sphere.center.set(mx, my, mz);
+        cell.sphere.radius = Math.hypot(maxX - mx, maxY - my, maxZ - mz);
+    }
+    cell.dirty = false;
 }
 
 interface ArchetypeBucket {
@@ -629,6 +676,9 @@ export function createCampusTreesLayer(
     shadowMesh.updateMatrix();
 
     const buckets: ArchetypeBucket[] = [];
+    const cullCellMap = new Map<string, TreeCullCell>();
+    const cullCells: TreeCullCell[] = [];
+    const testSphere = new THREE.Sphere();
     const matrix = new THREE.Matrix4();
     const position = new THREE.Vector3();
     const euler = new THREE.Euler();
@@ -638,11 +688,13 @@ export function createCampusTreesLayer(
     const barkColor = new THREE.Color();
     let totalTriangles = trees.length * 2; // shadow quads
     let shadowCursor = 0;
+    let currentOpacity = 0;
 
     for (const archetype of TREE_ARCHETYPES) {
         const list = byArchetype.get(archetype)!;
         if (!list.length) continue;
 
+        const archetypeIndex = buckets.length;
         const geom = customAssets?.[archetype] ?? buildTreeArchetypeGeometry(archetype);
         const hasTrunkAo = Boolean(geom.trunk.getAttribute('color'));
         const hasFoliageAo = Boolean(geom.foliage.getAttribute('color'));
@@ -701,8 +753,30 @@ export function createCampusTreesLayer(
             matrix.compose(position, shadowYawQuat, shadowScale);
             shadowMesh.setMatrixAt(shadowIndex, matrix);
 
-            records.push({
+            // Tight bounding sphere covering both the 3D crown/root skirt and projected ground shadow.
+            const shExt = Math.max(proj.scaleAlong, proj.scaleAcross);
+            const bMinX = Math.min(-tree.radius, proj.offsetX - shExt);
+            const bMaxX = Math.max(tree.radius, proj.offsetX + shExt);
+            const bMinY = Math.min(-tree.radius, proj.offsetY - shExt);
+            const bMaxY = Math.max(tree.radius, proj.offsetY + shExt);
+            const bMinZ = ROOT_DEPTH * tree.height - 1.5;
+            const bMaxZ = tree.height + 0.5;
+            const cullOffsetX = (bMinX + bMaxX) * 0.5;
+            const cullOffsetY = (bMinY + bMaxY) * 0.5;
+            const cullOffsetZ = (bMinZ + bMaxZ) * 0.5;
+            const cullRadius = Math.hypot(bMaxX - cullOffsetX, bMaxY - cullOffsetY, bMaxZ - cullOffsetZ) + 0.5;
+
+            const cellKey = `${Math.floor(coord.x / TREE_CULL_CELL_SIZE)},${Math.floor(coord.y / TREE_CULL_CELL_SIZE)}`;
+            let cell = cullCellMap.get(cellKey);
+            if (!cell) {
+                cell = { records: [], sphere: new THREE.Sphere(), dirty: true };
+                cullCellMap.set(cellKey, cell);
+                cullCells.push(cell);
+            }
+
+            const rec: TreeInstanceRecord = {
                 tree,
+                archetypeIndex,
                 shadowIndex,
                 x: coord.x,
                 y: coord.y,
@@ -714,8 +788,15 @@ export function createCampusTreesLayer(
                 shadowOffsetY: proj.offsetY,
                 shadowScale,
                 shadowYawQuat,
-                shadowTiltQuat
-            });
+                shadowTiltQuat,
+                cullOffsetX,
+                cullOffsetY,
+                cullOffsetZ,
+                cullRadius,
+                cell
+            };
+            cell.records.push(rec);
+            records.push(rec);
         }
 
         trunkMesh.instanceMatrix.needsUpdate = true;
@@ -735,6 +816,9 @@ export function createCampusTreesLayer(
         });
     }
 
+    for (const cell of cullCells) updateCullCellSphere(cell);
+    const allArchetypeMask = (1 << buckets.length) - 1;
+
     shadowMesh.instanceMatrix.needsUpdate = true;
     group.add(shadowMesh);
 
@@ -743,6 +827,7 @@ export function createCampusTreesLayer(
         count: trees.length,
         triangleCount: totalTriangles,
         setOpacity(opacity: number) {
+            currentOpacity = opacity;
             const transparent = opacity < 0.999;
             for (const bucket of buckets) {
                 for (const material of [bucket.trunkMaterial, bucket.foliageMaterial]) {
@@ -756,6 +841,52 @@ export function createCampusTreesLayer(
             }
             shadowMaterial.opacity = SHADOW_MAX_OPACITY * opacity;
             shadowMesh.visible = trees.length > 0 && opacity > 0.001;
+            if (opacity <= 0.001) group.visible = false;
+        },
+        updateFrustum(frustum: THREE.Frustum): boolean {
+            if (!trees.length || currentOpacity <= 0.001) {
+                group.visible = false;
+                return false;
+            }
+            let visibleMask = 0;
+            let anyVisible = false;
+            for (let c = 0; c < cullCells.length; c++) {
+                const cell = cullCells[c];
+                if (!frustum.intersectsSphere(cell.sphere)) continue;
+                const recs = cell.records;
+                for (let i = 0; i < recs.length; i++) {
+                    const rec = recs[i];
+                    const bit = 1 << rec.archetypeIndex;
+                    if (anyVisible && (visibleMask & bit)) continue;
+                    testSphere.center.set(rec.x + rec.cullOffsetX, rec.y + rec.cullOffsetY, rec.z + rec.cullOffsetZ);
+                    testSphere.radius = rec.cullRadius;
+                    if (frustum.intersectsSphere(testSphere)) {
+                        anyVisible = true;
+                        visibleMask |= bit;
+                        if (visibleMask === allArchetypeMask) break;
+                    }
+                }
+                if (visibleMask === allArchetypeMask) break;
+            }
+            group.visible = anyVisible;
+            if (anyVisible) {
+                for (let b = 0; b < buckets.length; b++) {
+                    const vis = Boolean(visibleMask & (1 << b));
+                    buckets[b].trunkMesh.visible = vis;
+                    buckets[b].foliageMesh.visible = vis;
+                }
+                shadowMesh.visible = true;
+            }
+            return anyVisible;
+        },
+        resetCulling() {
+            const visible = trees.length > 0 && currentOpacity > 0.001;
+            group.visible = visible;
+            for (const bucket of buckets) {
+                bucket.trunkMesh.visible = true;
+                bucket.foliageMesh.visible = true;
+            }
+            shadowMesh.visible = visible;
         },
         syncElevations(sampleElevation, terrainActive, force = false) {
             let anyChanged = false;
@@ -801,6 +932,7 @@ export function createCampusTreesLayer(
                         }
                     }
 
+                    if (rec.cell) rec.cell.dirty = true;
                     position.set(rec.x, rec.y, rec.z);
                     matrix.compose(position, rec.quaternion, rec.scale);
                     bucket.trunkMesh.setMatrixAt(i, matrix);
@@ -834,11 +966,16 @@ export function createCampusTreesLayer(
 
             if (shadowsChanged) {
                 shadowMesh.instanceMatrix.needsUpdate = true;
+                for (const cell of cullCells) {
+                    if (cell.dirty) updateCullCellSphere(cell);
+                }
                 anyChanged = true;
             }
             return { changed: anyChanged, unresolved };
         },
         dispose() {
+            cullCells.length = 0;
+            cullCellMap.clear();
             group.remove(shadowMesh);
             shadowMesh.dispose();
             shadowGeometry.dispose();

@@ -549,8 +549,25 @@ test('campus building data is sane', { skip: !existsSync(dataUrl) && 'campus-bui
     // Pedways are present, valid, and produce non-empty finite 3D geometry.
     assert.ok(Array.isArray(raw.pedways), 'raw.pedways is an array');
     assert.equal(pedways.length, raw.pedways.length);
-    assert.ok(pedways.length > 0, 'pedways are present');
+    assert.equal(pedways.length, 26, 'expected 26 elevated skybridges (excluding ground-level CAB-SAB corridor)');
     assert.equal(new Set(pedways.map(p => p.id)).size, pedways.length, 'pedway ids are unique');
+    assert.ok(!pedways.some(p => p.id === 'way/1312307217'), 'ground-level CAB-SAB passage way/1312307217 must not be a floating skybridge');
+    assert.ok(pedways.some(p => p.id === 'way/317635976'), 'elevated CAB-Cameron pedway way/317635976 must be present');
+
+    // CAB retains its solid south ground connector to SAB while staying clear of the east CAB-Cameron skybridge gap.
+    const cab = buildings.find(b => b.id === 'way/51063097');
+    assert.ok(cab, 'CAB mesh present');
+    let cabMinY = Infinity;
+    let cabEastGapTris = 0;
+    for (let b = 0; b < cab.positions.length; b += 9) {
+        const y0 = cab.positions[b + 1], y1 = cab.positions[b + 4], y2 = cab.positions[b + 7];
+        const xMax = Math.max(cab.positions[b], cab.positions[b + 3], cab.positions[b + 6]);
+        const yMid = (y0 + y1 + y2) / 3;
+        cabMinY = Math.min(cabMinY, y0, y1, y2);
+        if (xMax > -22 && yMid > 366 && yMid < 376) cabEastGapTris++;
+    }
+    assert.ok(cabMinY <= 300, `CAB south connector should reach SAB (minY=${cabMinY})`);
+    assert.equal(cabEastGapTris, 0, 'CAB east gap over CAB-Cameron pedway should stay stripped');
     for (const pedway of pedways) {
         assert.ok(pedway.points.length >= 2, `${pedway.id} has >= 2 points`);
         for (const [x, y] of pedway.points) {

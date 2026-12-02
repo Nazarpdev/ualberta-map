@@ -143,6 +143,12 @@ def campus_pedway_features(building_shapes_tm=None, to_tm=None):
         props = f.get('properties') or {}
         bridge = str(props.get('bridge') or '').strip().lower()
         man_made = str(props.get('man_made') or '').strip().lower()
+        indoor = str(props.get('indoor') or '').strip().lower()
+        # Ground-level enclosed building connectors (e.g. CAB–SAB way/1312307217)
+        # are tagged indoor=corridor without bridge=yes|pedestrian; keep their
+        # real City-GDB solid building mass instead of generating a floating skybridge.
+        if indoor == 'corridor' and bridge not in ('yes', 'pedestrian'):
+            continue
         if bridge not in ('yes', 'pedestrian') and man_made != 'bridge':
             continue
         tunnel = props.get('tunnel')

@@ -256,8 +256,15 @@ test('3D rendering modules enforce single RTT stack, AO vertex colors, and terra
     assert.ok(!map3dJs.includes('terrain-hillshade'), 'terrain-hillshade layer should be removed');
     assert.ok(!map3dJs.includes('route3d-hidden'), 'post-symbol route3d-hidden MapLibre layer must not split RTT stacks');
 
-    // Sculpted trees use smooth shading, baked vertex AO, strict bound normalization, and instanced ground shadows.
+    // High-zoom terrain/RTT/vector overscale caps, shared building shader materials, and spatial tree frustum culling.
+    assert.ok(map3dJs.includes('TERRAIN_RTT_MAX_ZOOM'), 'map3d must cap terrain RTT tile zoom to avoid RenderPool thrashing at z19-21');
+    assert.ok(map3dJs.includes('TERRAIN_MESH_SIZE'), 'map3d must cap terrain mesh subdivision size');
+    assert.ok(map3dJs.includes('VECTOR_OVERSCALE_MAX_ZOOM'), 'map3d must cap vector tile overscaling at high zoom');
+    assert.ok(map3dJs.includes('aBuildingHeight'), 'map3d must share building materials using per-vertex aBuildingHeight');
+
+    // Sculpted trees use smooth shading, baked vertex AO, strict bound normalization, frustum culling, and instanced ground shadows.
     assert.ok(trees3dJs.includes('vertexColors'), 'trees3d must enable vertexColors for baked AO');
     assert.ok(trees3dJs.includes('normalizePartsBounds'), 'trees3d must strictly normalize archetype bounds to <= 1.0');
     assert.ok(trees3dJs.includes('createGroundShadowTexture'), 'trees3d must render soft instanced ground shadows');
+    assert.ok(trees3dJs.includes('updateFrustum'), 'trees3d must frustum-cull off-screen tree cells');
 });

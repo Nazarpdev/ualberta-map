@@ -15,6 +15,13 @@ const TERRAIN_TILES = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/
 // maxzoom 14 (~5.6 m/px at 53.5 deg N) already exceeds the ~20-30 m underlying DEM resolution
 // and cuts DEM tile fetches/decoding/GPU textures by 4x compared to z15.
 const TERRAIN_MAX_ZOOM = 14;
+// Cap terrain RTT tiles and vector overscaling at z18 (~91 m tiles at 1024x1024 = 8.9 cm/px):
+// prevents MapLibre's RenderPool(30) LRU thrashing, 94-layer FBO re-rasterization on every
+// small pan, and 16x overscaled symbol/elevation storms when zoomed in to z19-21 over grass.
+const TERRAIN_RTT_MAX_ZOOM = 18;
+const TERRAIN_MESH_SIZE = 64;
+const VECTOR_OVERSCALE_MAX_ZOOM = 18;
+const EDGE_CELL_SIZE = 220;
 const TERRAIN_BOUNDS = [-113.65, 53.45, -113.40, 53.60];
 const ELEV_EPSILON = 0.05;
 const ELEV_SYNC_THROTTLE_MS = 350;
@@ -23,6 +30,7 @@ const ROUTE_COLOR = '#1b6b4b';
 const ROUTE_HIDDEN_OPACITY = 0.55;
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
 const ROOF_COLORS = { base: '#cfc7bc', indoor: '#a9ccb4', start: '#2c7754', end: '#b5362c' };
+const BUILDING_TONES = ['base', 'indoor', 'start', 'end'];
 const PEDWAY_SHELL_COLOR = '#e4dfd6';
 const PEDWAY_ROOF_COLOR = '#cfc8be';
 const PEDWAY_GLASS_COLOR = '#4d9876';
@@ -36,10 +44,12 @@ const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t) => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
-const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v4';
-function createBuildingMaterial(uCameraPos, uniforms) {
+const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v5';
+function createBuildingMaterial(uCameraPos, wallColor, roofColor, hovered) {
+    const uRoofColor = { value: new THREE.Color(roofColor) };
     const material = new THREE.MeshStandardMaterial({
-        color: COLORS.base,
+        color: wallColor,
+        emissive: hovered ? HOVER_EMISSIVE : 0,
         roughness: 0.8,
         metalness: 0.02,
         side: THREE.DoubleSide,
@@ -50,28 +60,30 @@ function createBuildingMaterial(uCameraPos, uniforms) {
     material.customProgramCacheKey = BUILDING_SHADER_CACHE_KEY;
     material.onBeforeCompile = shader => {
         shader.uniforms.uCameraPos = uCameraPos;
-        shader.uniforms.uRoofColor = uniforms.uRoofColor;
-        shader.uniforms.uBuildingHeight = uniforms.uBuildingHeight;
+        shader.uniforms.uRoofColor = uRoofColor;
         shader.vertexShader = shader.vertexShader
             .replace('#include <common>', `#include <common>
 attribute float aAo;
+attribute float aBuildingHeight;
 uniform vec3 uCameraPos;
 varying vec3 vModelPos;
 varying vec3 vModelNormal;
-varying float vAo;`)
+varying float vAo;
+varying float vBuildingHeight;`)
             .replace('#include <begin_vertex>', `#include <begin_vertex>
 vModelPos = transformed;
 float bldgNormLen = length(objectNormal);
 vModelNormal = bldgNormLen > 1e-6 ? objectNormal / bldgNormLen : vec3(0.0, 0.0, 1.0);
-vAo = aAo;`)
+vAo = aAo;
+vBuildingHeight = aBuildingHeight;`)
             .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
         shader.fragmentShader = shader.fragmentShader
             .replace('#include <common>', `#include <common>
 uniform vec3 uRoofColor;
-uniform float uBuildingHeight;
 varying vec3 vModelPos;
 varying vec3 vModelNormal;
-varying float vAo;`)
+varying float vAo;
+varying float vBuildingHeight;`)
             .replace('#include <color_fragment>', `#include <color_fragment>
 float bldgFragNormLen = length(vModelNormal);
 vec3 bldgNorm = bldgFragNormLen > 1e-6 ? vModelNormal / bldgFragNormLen : vec3(0.0, 0.0, 1.0);
@@ -79,16 +91,16 @@ float bldgIsRoof = smoothstep(0.55, 0.72, abs(bldgNorm.z));
 float bldgWallMask = 1.0 - bldgIsRoof;
 
 diffuseColor.rgb = mix(diffuseColor.rgb, uRoofColor, bldgIsRoof);
-float bldgParapetGate = step(4.0, uBuildingHeight);
-float bldgTopDist = max(0.0, uBuildingHeight - vModelPos.z);
+float bldgParapetGate = step(4.0, vBuildingHeight);
+float bldgTopDist = max(0.0, vBuildingHeight - vModelPos.z);
 float bldgParapet = bldgWallMask * bldgParapetGate * (1.0 - smoothstep(0.45, 0.65, bldgTopDist));
 float bldgReveal = bldgWallMask * bldgParapetGate * smoothstep(0.55, 0.70, bldgTopDist) * (1.0 - smoothstep(1.05, 1.25, bldgTopDist));
 diffuseColor.rgb = mix(diffuseColor.rgb, uRoofColor * 0.92, bldgParapet * 0.85);
 diffuseColor.rgb *= mix(1.0, 0.90, bldgReveal);
 
 float bldgGroundAo = mix(0.76, 1.0, smoothstep(0.0, 6.0, vModelPos.z));
-float bldgHFrac = clamp(vModelPos.z / max(uBuildingHeight, 1.0), 0.0, 1.0);
-float bldgTallLift = smoothstep(10.0, 45.0, uBuildingHeight);
+float bldgHFrac = clamp(vModelPos.z / max(vBuildingHeight, 1.0), 0.0, 1.0);
+float bldgTallLift = smoothstep(10.0, 45.0, vBuildingHeight);
 vec3 bldgHeightGrad = mix(vec3(1.0), vec3(1.045, 1.038, 1.022), bldgHFrac * (0.45 + 0.55 * bldgTallLift));
 diffuseColor.rgb *= bldgGroundAo * bldgHeightGrad;`)
             .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
@@ -267,6 +279,16 @@ export function createMap3d(options) {
     const fill = new THREE.DirectionalLight(0xdbe7f6, 0.42);
     fill.position.set(0.55, 0.65, 0.6);
     scene.add(hemi, sun, fill);
+    // Share just 8 MeshStandardMaterials (4 highlight tones x normal/hovered) across all 155
+    // buildings — per-building height is passed via a static aBuildingHeight vertex attribute.
+    const buildingMaterials = {};
+    const allBuildingMaterials = [];
+    for (const tone of BUILDING_TONES) {
+        const normal = createBuildingMaterial(uCameraPos, COLORS[tone], ROOF_COLORS[tone], false);
+        const lit = createBuildingMaterial(uCameraPos, COLORS[tone], ROOF_COLORS[tone], true);
+        buildingMaterials[tone] = [normal, lit];
+        allBuildingMaterials.push(normal, lit);
+    }
     const edgeGroup = new THREE.Group();
     edgeGroup.renderOrder = 2;
     edgeGroup.visible = false;
@@ -277,6 +299,7 @@ export function createMap3d(options) {
         depthTest: true,
         depthWrite: false
     });
+    const edgeCells = [];
     scene.add(edgeGroup);
     const pedwayShellMaterial = createPedwayShellMaterial(uCameraPos);
     const pedwayGlassMaterial = createPedwayGlassMaterial(uCameraPos);
@@ -307,6 +330,7 @@ export function createMap3d(options) {
     let pendingTrees = null;
     const modelMatrix = new THREE.Matrix4();
     const modelScale = new THREE.Vector3();
+    const cameraFrustum = new THREE.Frustum();
     /** Building, pedway & tree opacity: 0 invisible, 1 solid. */
     let opacity = 0;
     // While fading, a depth-only pass first, so only the front-most surfaces
@@ -333,7 +357,7 @@ export function createMap3d(options) {
     let needsWarmUp = true;
     function warmUp(target) {
         needsWarmUp = false;
-        const sample = buildings[0].material;
+        const sample = buildingMaterials.base[0];
         const prevEdgeVisible = edgeGroup.visible;
         const prevPedwayShellVisible = pedwayShellMesh?.visible ?? false;
         const prevPedwayGlassVisible = pedwayGlassMesh?.visible ?? false;
@@ -347,8 +371,10 @@ export function createMap3d(options) {
             pedwayGlassMesh.visible = true;
         if (pedwayRibLines)
             pedwayRibLines.visible = true;
-        if (treesLayer)
+        if (treesLayer) {
+            treesLayer.resetCulling();
             treesLayer.group.visible = true;
+        }
         if (routeOverlayMesh)
             routeOverlayMesh.visible = true;
         target.resetState();
@@ -421,8 +447,40 @@ export function createMap3d(options) {
             if (Math.abs(e[11]) > 1e-12)
                 uCameraPos.value.set(e[8] / e[11], e[9] / e[11], e[10] / e[11]);
             haveMatrix = true;
+            // Frustum-cull buildings, pedways, trees, and route overlay up front: when zoomed into
+            // empty grass with zero 3D geometry on screen, skip renderer.resetState() and render() entirely.
+            cameraFrustum.setFromProjectionMatrix(camera.projectionMatrix);
+            const treesVisible = treesLayer ? treesLayer.updateFrustum(cameraFrustum) : false;
+            let buildingsVisible = false;
+            for (let i = 0; i < buildings.length; i++) {
+                if (cameraFrustum.intersectsBox(buildings[i].worldBox)) {
+                    buildingsVisible = true;
+                    break;
+                }
+            }
+            edgeGroup.visible = buildingsVisible;
+            let pedwaysVisible = false;
+            for (let i = 0; i < pedwaySlices.length; i++) {
+                if (cameraFrustum.intersectsSphere(pedwaySlices[i].sphere)) {
+                    pedwaysVisible = true;
+                    break;
+                }
+            }
+            if (pedwayShellMesh)
+                pedwayShellMesh.visible = pedwaysVisible;
+            if (pedwayGlassMesh)
+                pedwayGlassMesh.visible = pedwaysVisible;
+            if (pedwayRibLines)
+                pedwayRibLines.visible = pedwaysVisible;
+            const routeVisible = Boolean(routeOverlayMesh &&
+                routeOverlayMesh.geometry.boundingSphere &&
+                cameraFrustum.intersectsSphere(routeOverlayMesh.geometry.boundingSphere));
+            if (routeOverlayMesh)
+                routeOverlayMesh.visible = routeVisible;
+            if (!buildingsVisible && !pedwaysVisible && !treesVisible && !routeVisible)
+                return;
             renderer.resetState();
-            if (opacity < 0.999) {
+            if (opacity < 0.999 && (buildingsVisible || pedwaysVisible)) {
                 edgeGroup.visible = false;
                 if (pedwayGlassMesh)
                     pedwayGlassMesh.visible = false;
@@ -435,15 +493,15 @@ export function createMap3d(options) {
                 scene.overrideMaterial = depthOnly;
                 renderer.render(scene, camera);
                 scene.overrideMaterial = null;
-                edgeGroup.visible = true;
+                edgeGroup.visible = buildingsVisible;
                 if (pedwayGlassMesh)
-                    pedwayGlassMesh.visible = true;
+                    pedwayGlassMesh.visible = pedwaysVisible;
                 if (pedwayRibLines)
-                    pedwayRibLines.visible = true;
+                    pedwayRibLines.visible = pedwaysVisible;
                 if (treesLayer)
-                    treesLayer.group.visible = true;
+                    treesLayer.group.visible = treesVisible;
                 if (routeOverlayMesh)
-                    routeOverlayMesh.visible = true;
+                    routeOverlayMesh.visible = routeVisible;
             }
             renderer.render(scene, camera);
         },
@@ -463,18 +521,20 @@ export function createMap3d(options) {
             for (const building of buildings) {
                 scene.remove(building.mesh);
                 building.mesh.geometry.dispose();
-                building.material.dispose();
             }
             buildings.length = 0;
             meshToBuilding.clear();
+            for (const material of allBuildingMaterials)
+                material.dispose();
             pedwayShellMesh?.geometry.dispose();
             pedwayShellMaterial.dispose();
             pedwayGlassMesh?.geometry.dispose();
             pedwayGlassMaterial.dispose();
             pedwayRibLines?.geometry.dispose();
             pedwayRibMaterial.dispose();
-            for (const child of edgeGroup.children)
-                child.geometry.dispose();
+            for (const cell of edgeCells)
+                cell.lines.geometry.dispose();
+            edgeCells.length = 0;
             edgeMaterial.dispose();
             depthOnly.dispose();
             renderer?.dispose();
@@ -602,13 +662,15 @@ export function createMap3d(options) {
                 building.resolved = false;
                 if (Math.abs(building.groundZ) <= ELEV_EPSILON)
                     continue;
+                const delta = -building.groundZ;
                 building.groundZ = 0;
                 building.mesh.position.z = 0;
                 building.mesh.updateMatrix();
                 building.mesh.updateMatrixWorld(true);
-                building.edges.position.z = 0;
-                building.edges.updateMatrix();
-                building.edges.updateMatrixWorld(true);
+                if (building.edgeCell) {
+                    shiftVertexZ(building.edgeCell.posAttr, building.edgeStart, building.edgeEnd, delta);
+                    building.edgeCell.dirty = true;
+                }
                 building.worldBox.copy(building.localBox);
                 changed = true;
                 continue;
@@ -624,20 +686,29 @@ export function createMap3d(options) {
                 continue;
             if (Math.abs(sampled.z - building.groundZ) <= ELEV_EPSILON)
                 continue;
+            const delta = sampled.z - building.groundZ;
             building.groundZ = sampled.z;
             building.mesh.position.z = sampled.z;
             building.mesh.updateMatrix();
             building.mesh.updateMatrixWorld(true);
-            building.edges.position.z = sampled.z;
-            building.edges.updateMatrix();
-            building.edges.updateMatrixWorld(true);
+            if (building.edgeCell) {
+                shiftVertexZ(building.edgeCell.posAttr, building.edgeStart, building.edgeEnd, delta);
+                building.edgeCell.dirty = true;
+            }
             building.worldBox.copy(building.localBox);
             building.worldBox.min.z += sampled.z;
             building.worldBox.max.z += sampled.z;
             changed = true;
         }
+        for (const cell of edgeCells) {
+            if (!cell.dirty)
+                continue;
+            cell.dirty = false;
+            cell.posAttr.needsUpdate = true;
+            cell.lines.geometry.computeBoundingSphere();
+        }
         // Shift each elevated pedway's vertex slice inside the 3 merged buffers so all
-        // 27 skybridges stay locked to local terrain elevation in just 3 draw calls.
+        // skybridges stay locked to local terrain elevation in just 3 draw calls.
         let pedwaysChanged = false;
         const shellAttr = pedwayShellMesh?.geometry.getAttribute('position');
         const glassAttr = pedwayGlassMesh?.geometry.getAttribute('position');
@@ -649,6 +720,7 @@ export function createMap3d(options) {
                     continue;
                 const delta = -slice.groundZ;
                 slice.groundZ = 0;
+                slice.sphere.center.z = slice.baseCenterZ;
                 shiftVertexZ(shellAttr, slice.shellStart, slice.shellEnd, delta);
                 shiftVertexZ(glassAttr, slice.glassStart, slice.glassEnd, delta);
                 shiftVertexZ(ribAttr, slice.ribStart, slice.ribEnd, delta);
@@ -668,6 +740,7 @@ export function createMap3d(options) {
                 continue;
             const delta = sampled.z - slice.groundZ;
             slice.groundZ = sampled.z;
+            slice.sphere.center.z = slice.baseCenterZ + sampled.z;
             shiftVertexZ(shellAttr, slice.shellStart, slice.shellEnd, delta);
             shiftVertexZ(glassAttr, slice.glassStart, slice.glassEnd, delta);
             shiftVertexZ(ribAttr, slice.ribStart, slice.ribEnd, delta);
@@ -729,6 +802,29 @@ export function createMap3d(options) {
             syncElevations(refine);
         }, wait);
     }
+    function tuneTerrainPerformance() {
+        const terrainObj = map.terrain;
+        if (!terrainObj)
+            return;
+        if (terrainObj.tileManager)
+            terrainObj.tileManager.maxzoom = TERRAIN_RTT_MAX_ZOOM;
+        if (typeof terrainObj.meshSize === 'number' && terrainObj.meshSize > TERRAIN_MESH_SIZE) {
+            terrainObj.meshSize = TERRAIN_MESH_SIZE;
+        }
+    }
+    function capSourceZoom(sourceId, maxZoomCap) {
+        try {
+            map.setSourceTileLodParams(9.314, 3.0, sourceId);
+            const src = map.getSource(sourceId);
+            if (src && typeof src.calculateTileZoom === 'function') {
+                const baseCalc = src.calculateTileZoom;
+                src.calculateTileZoom = (...calcArgs) => Math.min(maxZoomCap, baseCalc(...calcArgs));
+            }
+        }
+        catch (error) {
+            console.warn(`Could not cap tile LOD zoom for ${sourceId}`, error);
+        }
+    }
     function setTerrainEnabled(enabled) {
         terrainActive = enabled;
         elevationsSettled = false;
@@ -739,8 +835,10 @@ export function createMap3d(options) {
             return;
         const current = map.getTerrain();
         if (enabled) {
-            if (!current)
+            if (!current) {
                 map.setTerrain({ source: TERRAIN_SOURCE, exaggeration: 1.0 });
+                tuneTerrainPerformance();
+            }
         }
         else if (current) {
             map.setTerrain(null);
@@ -801,47 +899,83 @@ export function createMap3d(options) {
     function addBuildings(raw) {
         const data = parseCampusBuildings(raw, message => console.warn(message));
         ensureOrigin(data.origin);
+        const edgeCellBuilders = new Map();
+        const boxCenter = new THREE.Vector3();
         for (const item of data.buildings) {
+            const vertCount = item.positions.length / 3;
+            const heights = new Float32Array(vertCount);
+            heights.fill(item.height);
             const geometry = new THREE.BufferGeometry();
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
             geometry.setAttribute('normal', new THREE.BufferAttribute(computeSmoothNormals(item.positions, 30), 3));
             geometry.setAttribute('aAo', new THREE.BufferAttribute(item.ao, 1, true));
+            geometry.setAttribute('aBuildingHeight', new THREE.BufferAttribute(heights, 1));
             geometry.computeBoundingSphere();
             geometry.computeBoundingBox();
             const localBox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3();
             const worldBox = localBox.clone();
             const key = normalizeName(item.name);
-            const uniforms = {
-                uRoofColor: { value: new THREE.Color(ROOF_COLORS.base) },
-                uBuildingHeight: { value: item.height }
-            };
-            const material = createBuildingMaterial(uCameraPos, uniforms);
-            const mesh = new THREE.Mesh(geometry, material);
+            const indoor = Boolean(key) && indoorKeys.has(key);
+            const tone = indoor ? 'indoor' : 'base';
+            const mesh = new THREE.Mesh(geometry, buildingMaterials[tone][0]);
             mesh.matrixAutoUpdate = false;
             mesh.updateMatrix();
             mesh.updateMatrixWorld(true);
             scene.add(mesh);
-            const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
-            edges.matrixAutoUpdate = false;
-            edges.updateMatrix();
-            edges.updateMatrixWorld(true);
-            edgeGroup.add(edges);
             const record = {
                 data: item,
                 mesh,
-                edges,
-                material,
-                uniforms,
+                edgeCell: null,
+                edgeStart: 0,
+                edgeEnd: 0,
+                tone,
                 localBox,
                 worldBox,
-                indoor: Boolean(key) && indoorKeys.has(key),
+                indoor,
                 key,
                 samplePoints: buildingSamplePoints(item),
                 groundZ: 0,
                 resolved: false
             };
+            const edgesGeom = new THREE.EdgesGeometry(geometry, 28);
+            const edgePosAttr = edgesGeom.getAttribute('position');
+            if (edgePosAttr && edgePosAttr.array.length > 0) {
+                const edgePos = new Float32Array(edgePosAttr.array);
+                localBox.getCenter(boxCenter);
+                const cellKey = `${Math.floor(boxCenter.x / EDGE_CELL_SIZE)},${Math.floor(boxCenter.y / EDGE_CELL_SIZE)}`;
+                let builder = edgeCellBuilders.get(cellKey);
+                if (!builder) {
+                    builder = { parts: [], offset: 0, bindings: [] };
+                    edgeCellBuilders.set(cellKey, builder);
+                }
+                const start = builder.offset;
+                builder.offset += edgePos.length;
+                builder.parts.push(edgePos);
+                builder.bindings.push({ record, start, end: builder.offset });
+            }
+            edgesGeom.dispose();
             buildings.push(record);
             meshToBuilding.set(mesh, record);
+        }
+        // Merge building edge segments into spatial grid cells (~12-16 draw calls total
+        // instead of 155, while keeping tight per-cell bounding spheres for frustum culling).
+        for (const builder of edgeCellBuilders.values()) {
+            const geom = new THREE.BufferGeometry();
+            const posAttr = new THREE.BufferAttribute(concatFloat32(builder.parts), 3);
+            geom.setAttribute('position', posAttr);
+            geom.computeBoundingSphere();
+            const lines = new THREE.LineSegments(geom, edgeMaterial);
+            lines.matrixAutoUpdate = false;
+            lines.updateMatrix();
+            lines.updateMatrixWorld(true);
+            edgeGroup.add(lines);
+            const cell = { lines, posAttr, dirty: false };
+            edgeCells.push(cell);
+            for (const binding of builder.bindings) {
+                binding.record.edgeCell = cell;
+                binding.record.edgeStart = binding.start;
+                binding.record.edgeEnd = binding.end;
+            }
         }
         // Build per-pedway slices and merge into 3 buffers so all skybridges share
         // 3 draw calls while shifting independently onto sloped terrain.
@@ -866,11 +1000,36 @@ export function createMap3d(options) {
             glassPosParts.push(built.glassPositions);
             glassNormParts.push(built.glassNormals);
             ribPosParts.push(built.ribPositions);
+            let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity;
+            let pMinZ = Infinity, pMaxZ = -Infinity;
+            for (const buf of [built.shellPositions, built.glassPositions, built.ribPositions]) {
+                for (let i = 0; i < buf.length; i += 3) {
+                    const x = buf[i], y = buf[i + 1], z = buf[i + 2];
+                    if (x < pMinX)
+                        pMinX = x;
+                    if (x > pMaxX)
+                        pMaxX = x;
+                    if (y < pMinY)
+                        pMinY = y;
+                    if (y > pMaxY)
+                        pMaxY = y;
+                    if (z < pMinZ)
+                        pMinZ = z;
+                    if (z > pMaxZ)
+                        pMaxZ = z;
+                }
+            }
+            const cx = (pMinX + pMaxX) * 0.5;
+            const cy = (pMinY + pMaxY) * 0.5;
+            const cz = (pMinZ + pMaxZ) * 0.5;
+            const radius = Math.hypot(pMaxX - cx, pMaxY - cy, pMaxZ - cz) + 0.5;
             pedwaySlices.push({
                 samplePoints: pedwaySamplePoints(pedway),
                 shellStart, shellEnd: shellOff,
                 glassStart, glassEnd: glassOff,
                 ribStart, ribEnd: ribOff,
+                sphere: new THREE.Sphere(new THREE.Vector3(cx, cy, cz), radius),
+                baseCenterZ: cz,
                 groundZ: 0,
                 resolved: false
             });
@@ -933,7 +1092,7 @@ export function createMap3d(options) {
     function setOpacity(value) {
         opacity = value;
         const transparent = opacity < 0.999;
-        for (const { material } of buildings) {
+        for (const material of allBuildingMaterials) {
             if (material.transparent !== transparent) {
                 material.transparent = transparent;
                 material.depthWrite = !transparent;
@@ -1089,13 +1248,12 @@ export function createMap3d(options) {
     function applyColours() {
         const start = resolve(targets.start), end = resolve(targets.end);
         for (const building of buildings) {
-            const state = building === end ? 'end'
+            const tone = building === end ? 'end'
                 : building === start ? 'start'
                     : building.indoor ? 'indoor'
                         : 'base';
-            building.material.color.set(COLORS[state]);
-            building.material.emissive.setHex(building === hovered ? HOVER_EMISSIVE : 0);
-            building.uniforms.uRoofColor.value.set(ROOF_COLORS[state]);
+            building.tone = tone;
+            building.mesh.material = buildingMaterials[tone][building === hovered ? 1 : 0];
         }
         map.triggerRepaint();
     }
@@ -1116,9 +1274,9 @@ export function createMap3d(options) {
             const prev = hovered;
             hovered = building;
             if (prev)
-                prev.material.emissive.setHex(0);
+                prev.mesh.material = buildingMaterials[prev.tone][0];
             if (hovered)
-                hovered.material.emissive.setHex(HOVER_EMISSIVE);
+                hovered.mesh.material = buildingMaterials[hovered.tone][1];
             map.triggerRepaint();
         }
         map.getCanvas().style.cursor = building ? 'pointer' : '';
@@ -1185,6 +1343,12 @@ export function createMap3d(options) {
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint)
                 translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
+        // Cap vector basemap overscaling at z18 (all style layers including z17 POIs stay active,
+        // while z19-21 zooming avoids worker reparses, freeRtt() wipes, and 16x symbol/elevation storms).
+        for (const [sourceId, sourceSpec] of Object.entries(style.sources)) {
+            if (sourceSpec.type === 'vector')
+                capSourceZoom(sourceId, VECTOR_OVERSCALE_MAX_ZOOM);
+        }
         // Single AWS Terrarium DEM source (z14 maxzoom) — avoids dual-DEM decoding and
         // offscreen hillshade passes so terrain stays responsive at 60 FPS.
         map.addSource(TERRAIN_SOURCE, {
@@ -1195,6 +1359,7 @@ export function createMap3d(options) {
             maxzoom: TERRAIN_MAX_ZOOM,
             bounds: TERRAIN_BOUNDS
         });
+        capSourceZoom(TERRAIN_SOURCE, TERRAIN_RTT_MAX_ZOOM);
         try {
             map.setSky({
                 'sky-color': '#bdd9f2',
