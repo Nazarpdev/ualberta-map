@@ -1,5 +1,6 @@
-/** The 3D campus view: a MapLibre map (pitch/rotate) with the real building
- *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
+/** The 3D campus view: a MapLibre map (pitch/rotate) with real DEM terrain,
+ *  campus building meshes, and sculpted species-accurate instanced 3D trees
+ *  drawn by three.js in a custom layer. Loaded on demand by map.ts. */
 import * as THREE from 'three';
 import { clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
 import { parseCampusTrees } from './trees3d-data.mjs';
@@ -8,15 +9,17 @@ const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
 const TREES_URL = '/3d/campus-trees.json';
 const TERRAIN_SOURCE = 'terrain-dem';
-const HILLSHADE_SOURCE = 'hillshade-dem';
-const HILLSHADE_LAYER = 'terrain-hillshade';
 const TERRAIN_TILES = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'];
 // Keep DEM tile requests bounded to greater Edmonton while covering the full 3D horizon.
+// maxzoom 14 (~5.6 m/px at 53.5 deg N) already exceeds the ~20-30 m underlying DEM resolution
+// and cuts DEM tile fetches/decoding/GPU textures by 4x compared to z15.
+const TERRAIN_MAX_ZOOM = 14;
 const TERRAIN_BOUNDS = [-113.65, 53.45, -113.40, 53.60];
 const ELEV_EPSILON = 0.05;
 const ELEV_SYNC_THROTTLE_MS = 350;
 const ELEV_REFINE_THROTTLE_MS = 1200;
 const ROUTE_COLOR = '#1b6b4b';
+const ROUTE_HIDDEN_OPACITY = 0.55;
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
 const HOVER_EMISSIVE = 0x3a3a3a;
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
@@ -24,6 +27,59 @@ const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t) => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
+/** Build a dashed ground-hugging ribbon geometry for the hidden/indoor route overlay
+ *  inside Three.js so MapLibre never splits its RenderToTexture pass into a 2nd stack. */
+function buildDashedRouteGeometry(lines, toModel, sampleElev) {
+    const verts = [];
+    const dashLen = 2.4;
+    const gapLen = 2.4;
+    const cycle = dashLen + gapLen;
+    const halfWidth = 0.85;
+    for (const line of lines) {
+        if (line.length < 2)
+            continue;
+        const pts = [];
+        for (const [lat, lng] of line) {
+            const m = toModel(lng, lat);
+            const z = (sampleElev(lng, lat) ?? 0) + 0.45;
+            pts.push({ x: m.x, y: m.y, z });
+        }
+        let phase = 0;
+        for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i];
+            const b = pts[i + 1];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const dz = b.z - a.z;
+            const segLen = Math.hypot(dx, dy);
+            if (segLen < 1e-3)
+                continue;
+            const nx = (-dy / segLen) * halfWidth;
+            const ny = (dx / segLen) * halfWidth;
+            let dist = 0;
+            while (dist < segLen) {
+                const mod = phase % cycle;
+                const inDash = mod < dashLen;
+                const step = Math.min(segLen - dist, inDash ? dashLen - mod : cycle - mod);
+                if (inDash && step > 0.05) {
+                    const t0 = dist / segLen;
+                    const t1 = (dist + step) / segLen;
+                    const x0 = a.x + dx * t0, y0 = a.y + dy * t0, z0 = a.z + dz * t0;
+                    const x1 = a.x + dx * t1, y1 = a.y + dy * t1, z1 = a.z + dz * t1;
+                    verts.push(x0 - nx, y0 - ny, z0, x0 + nx, y0 + ny, z0, x1 + nx, y1 + ny, z1, x0 - nx, y0 - ny, z0, x1 + nx, y1 + ny, z1, x1 - nx, y1 - ny, z1);
+                }
+                dist += step;
+                phase += step;
+            }
+        }
+    }
+    if (!verts.length)
+        return null;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geom.computeBoundingSphere();
+    return geom;
+}
 export function createMap3d(options) {
     const { container, campusBounds } = options;
     const indoorKeys = new Set(options.indoorNames.map(normalizeName));
@@ -37,6 +93,9 @@ export function createMap3d(options) {
         center: [(campusBounds.west + campusBounds.east) / 2, (campusBounds.south + campusBounds.north) / 2],
         zoom: 15,
         minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, maxPitch: 70,
+        // Disable 300ms symbol-fade repaint storms during pan/zoom and cap extreme >2x DPR fillrate.
+        fadeDuration: 0,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         canvasContextAttributes: { antialias: true },
         attributionControl: { compact: true }
     });
@@ -47,6 +106,10 @@ export function createMap3d(options) {
         const clamped = clampCenter(center, campusBounds);
         if (clamped[0] !== center[0] || clamped[1] !== center[1])
             map.jumpTo({ center: clamped });
+        if (terrainActive && pendingSyncAfterMove) {
+            pendingSyncAfterMove = false;
+            scheduleElevationSync(pendingForceRefine);
+        }
     });
     const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     // --- three.js scene -------------------------------------------------
@@ -57,10 +120,36 @@ export function createMap3d(options) {
     const sun = new THREE.DirectionalLight(0xffffff, 1.5);
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
     scene.add(hemi, sun);
+    // Share 8 materials (4 tones x normal/hovered) across all 147 buildings instead of 147 unique materials.
+    const buildingMaterials = {
+        base: new THREE.MeshLambertMaterial({ color: COLORS.base, side: THREE.DoubleSide }),
+        indoor: new THREE.MeshLambertMaterial({ color: COLORS.indoor, side: THREE.DoubleSide }),
+        start: new THREE.MeshLambertMaterial({ color: COLORS.start, side: THREE.DoubleSide }),
+        end: new THREE.MeshLambertMaterial({ color: COLORS.end, side: THREE.DoubleSide })
+    };
+    const hoveredMaterials = {
+        base: new THREE.MeshLambertMaterial({ color: COLORS.base, emissive: HOVER_EMISSIVE, side: THREE.DoubleSide }),
+        indoor: new THREE.MeshLambertMaterial({ color: COLORS.indoor, emissive: HOVER_EMISSIVE, side: THREE.DoubleSide }),
+        start: new THREE.MeshLambertMaterial({ color: COLORS.start, emissive: HOVER_EMISSIVE, side: THREE.DoubleSide }),
+        end: new THREE.MeshLambertMaterial({ color: COLORS.end, emissive: HOVER_EMISSIVE, side: THREE.DoubleSide })
+    };
+    const allBuildingMaterials = [...Object.values(buildingMaterials), ...Object.values(hoveredMaterials)];
+    const routeOverlayMaterial = new THREE.MeshBasicMaterial({
+        color: ROUTE_COLOR,
+        transparent: true,
+        opacity: 0,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide
+    });
+    let routeOverlayMesh = null;
+    let routeLines = [];
     const buildings = [];
+    const meshToBuilding = new Map();
     let treesLayer = null;
     let pendingTrees = null;
     const modelMatrix = new THREE.Matrix4();
+    const modelScale = new THREE.Vector3();
     /** Building & tree opacity: 0 invisible, 1 solid. */
     let opacity = 0;
     // While fading, a depth-only pass first, so only the front-most surfaces
@@ -72,6 +161,7 @@ export function createMap3d(options) {
     let terrainActive = false;
     let elevationSyncTimer = 0;
     let pendingForceRefine = false;
+    let pendingSyncAfterMove = false;
     let lastElevSyncAt = 0;
     let lastRefinedZoom = -1;
     let elevationsSettled = false;
@@ -80,22 +170,26 @@ export function createMap3d(options) {
     let needsWarmUp = true;
     function warmUp(target) {
         needsWarmUp = false;
-        const sample = buildings[0].material;
+        const sample = buildingMaterials.base;
         target.resetState();
         for (const transparent of [false, true]) {
             sample.transparent = transparent;
             sample.needsUpdate = true;
             target.compile(scene, camera);
         }
-        sample.transparent = opacity < 1;
+        sample.transparent = opacity < 0.999;
         sample.needsUpdate = true;
         if (treesLayer)
             treesLayer.group.visible = false;
+        if (routeOverlayMesh)
+            routeOverlayMesh.visible = false;
         scene.overrideMaterial = depthOnly;
         target.compile(scene, camera);
         scene.overrideMaterial = null;
         if (treesLayer)
             treesLayer.group.visible = true;
+        if (routeOverlayMesh)
+            routeOverlayMesh.visible = opacity > 0.001;
     }
     const layer = {
         id: LAYER_ID,
@@ -118,19 +212,24 @@ export function createMap3d(options) {
             // Match MapLibre's per-frame vertical scale (evaluated at map.getCenter().lat)
             // so building and tree elevations stay locked to the DEM without latitude drift.
             const zScale = maplibregl.MercatorCoordinate.fromLngLat(map.getCenter(), 0).meterInMercatorCoordinateUnits();
-            modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, zScale));
+            modelScale.set(metre, -metre, zScale);
+            modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(modelScale);
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix).multiply(modelMatrix);
             camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
             haveMatrix = true;
             renderer.resetState();
-            if (opacity < 1) {
+            if (opacity < 0.999) {
                 if (treesLayer)
                     treesLayer.group.visible = false;
+                if (routeOverlayMesh)
+                    routeOverlayMesh.visible = false;
                 scene.overrideMaterial = depthOnly;
                 renderer.render(scene, camera);
                 scene.overrideMaterial = null;
                 if (treesLayer)
                     treesLayer.group.visible = true;
+                if (routeOverlayMesh)
+                    routeOverlayMesh.visible = true;
             }
             renderer.render(scene, camera);
         },
@@ -139,14 +238,22 @@ export function createMap3d(options) {
                 clearTimeout(elevationSyncTimer);
                 elevationSyncTimer = 0;
             }
+            if (routeOverlayMesh) {
+                scene.remove(routeOverlayMesh);
+                routeOverlayMesh.geometry.dispose();
+                routeOverlayMesh = null;
+            }
+            routeOverlayMaterial.dispose();
             treesLayer?.dispose();
             treesLayer = null;
             for (const building of buildings) {
                 scene.remove(building.mesh);
                 building.mesh.geometry.dispose();
-                building.material.dispose();
             }
             buildings.length = 0;
+            meshToBuilding.clear();
+            for (const material of allBuildingMaterials)
+                material.dispose();
             depthOnly.dispose();
             renderer?.dispose();
         }
@@ -166,24 +273,41 @@ export function createMap3d(options) {
         metre = origin.meterInMercatorCoordinateUnits();
         // Mercator y points south; flipping it here keeps the meshes in
         // east/north/up metres and the overall transform right-handed.
-        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
+        modelScale.set(metre, -metre, metre);
+        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(modelScale);
     };
     // --- terrain elevation sync -----------------------------------------
-    const sampleGroundElevation = (lon, lat) => {
+    // Create a fast per-pass sampler that avoids calling MapLibre's coveringTiles()
+    // 1,400+ times synchronously inside queryTerrainElevation().
+    const reusableLngLat = new maplibregl.LngLat(0, 0);
+    function createElevationSampler() {
         if (!loaded || !terrainActive || !map.getTerrain())
-            return null;
-        const elev = map.queryTerrainElevation([lon, lat]);
-        return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
-    };
-    function computeBuildingGroundZ(samplePoints) {
+            return () => null;
+        const terrainObj = map.terrain;
+        const fastLookup = terrainObj?.getElevationForLngLatZoom;
+        if (typeof fastLookup === 'function') {
+            const zoom = Math.min(TERRAIN_MAX_ZOOM, Math.max(0, Math.ceil(map.getZoom())));
+            return (lon, lat) => {
+                reusableLngLat.lng = lon;
+                reusableLngLat.lat = lat;
+                const elev = fastLookup.call(terrainObj, reusableLngLat, zoom);
+                return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
+            };
+        }
+        return (lon, lat) => {
+            const elev = map.queryTerrainElevation([lon, lat]);
+            return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
+        };
+    }
+    function computeBuildingGroundZ(samplePoints, sampleElev) {
         let minElev = Infinity;
         let maxElev = -Infinity;
         let validCount = 0;
         for (const [lon, lat] of samplePoints) {
-            const elev = map.queryTerrainElevation([lon, lat]);
+            const elev = sampleElev(lon, lat);
             // Before a DEM tile loads, MapLibre renders terrain at 0 and returns 0.
             // Only anchor to real elevation once live DEM samples are available.
-            if (typeof elev === 'number' && Number.isFinite(elev) && Math.abs(elev) > 1e-3) {
+            if (elev !== null && Math.abs(elev) > 1e-3) {
                 if (elev < minElev)
                     minElev = elev;
                 if (elev > maxElev)
@@ -198,6 +322,25 @@ export function createMap3d(options) {
         const skirt = Math.min(1.5, 0.35 + slopeSpan * 0.35);
         return { z: minElev - skirt, resolved: validCount === samplePoints.length };
     }
+    function updateRouteOverlay(sampleElev) {
+        if (routeOverlayMesh) {
+            scene.remove(routeOverlayMesh);
+            routeOverlayMesh.geometry.dispose();
+            routeOverlayMesh = null;
+        }
+        if (!origin || !routeLines.length)
+            return;
+        const sampler = sampleElev ?? createElevationSampler();
+        const geom = buildDashedRouteGeometry(routeLines, toModel, sampler);
+        if (!geom)
+            return;
+        routeOverlayMesh = new THREE.Mesh(geom, routeOverlayMaterial);
+        routeOverlayMesh.matrixAutoUpdate = false;
+        routeOverlayMesh.renderOrder = 5;
+        routeOverlayMesh.visible = opacity > 0.001;
+        routeOverlayMesh.updateMatrix();
+        scene.add(routeOverlayMesh);
+    }
     function syncElevations(force = false) {
         if (elevationSyncTimer) {
             clearTimeout(elevationSyncTimer);
@@ -208,6 +351,7 @@ export function createMap3d(options) {
         if (!origin)
             return;
         const active = loaded && terrainActive && Boolean(map.getTerrain());
+        const sampleElev = createElevationSampler();
         let changed = false;
         let unresolved = 0;
         for (const building of buildings) {
@@ -219,12 +363,13 @@ export function createMap3d(options) {
                 building.mesh.position.z = 0;
                 building.mesh.updateMatrix();
                 building.mesh.updateMatrixWorld(true);
+                building.worldBox.copy(building.localBox);
                 changed = true;
                 continue;
             }
             if (!force && building.resolved)
                 continue;
-            const sampled = computeBuildingGroundZ(building.samplePoints);
+            const sampled = computeBuildingGroundZ(building.samplePoints, sampleElev);
             if (sampled.resolved)
                 building.resolved = true;
             else
@@ -237,17 +382,23 @@ export function createMap3d(options) {
             building.mesh.position.z = sampled.z;
             building.mesh.updateMatrix();
             building.mesh.updateMatrixWorld(true);
+            building.worldBox.copy(building.localBox);
+            building.worldBox.min.z += sampled.z;
+            building.worldBox.max.z += sampled.z;
             changed = true;
         }
         if (treesLayer) {
-            const treeRes = treesLayer.syncElevations(sampleGroundElevation, active, force);
+            const treeRes = treesLayer.syncElevations(sampleElev, active, force);
             if (treeRes.changed)
                 changed = true;
             unresolved += treeRes.unresolved;
         }
+        if (routeLines.length && (changed || force)) {
+            updateRouteOverlay(sampleElev);
+        }
         elevationsSettled = active && unresolved === 0 && (buildings.length > 0 || Boolean(treesLayer));
         if (active && elevationsSettled && (force || lastRefinedZoom < 0)) {
-            lastRefinedZoom = Math.floor(map.getZoom());
+            lastRefinedZoom = Math.min(TERRAIN_MAX_ZOOM, Math.floor(map.getZoom()));
         }
         if (changed)
             map.triggerRepaint();
@@ -261,6 +412,11 @@ export function createMap3d(options) {
             return;
         if (force)
             pendingForceRefine = true;
+        // Never interrupt an active pan/zoom/orbit gesture with a refinement sync once settled.
+        if (elevationsSettled && map.isMoving()) {
+            pendingSyncAfterMove = true;
+            return;
+        }
         if (elevationSyncTimer)
             return;
         const minGap = pendingForceRefine ? ELEV_REFINE_THROTTLE_MS : ELEV_SYNC_THROTTLE_MS;
@@ -275,6 +431,7 @@ export function createMap3d(options) {
     function setTerrainEnabled(enabled) {
         terrainActive = enabled;
         elevationsSettled = false;
+        pendingSyncAfterMove = false;
         if (!enabled)
             lastRefinedZoom = -1;
         if (!loaded)
@@ -336,29 +493,39 @@ export function createMap3d(options) {
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
             geometry.computeVertexNormals(); // non-indexed: one flat normal per face
             geometry.computeBoundingSphere();
+            geometry.computeBoundingBox();
+            const localBox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3();
+            const worldBox = localBox.clone();
             const key = normalizeName(item.name);
-            const material = new THREE.MeshLambertMaterial({ color: COLORS.base, side: THREE.DoubleSide });
-            const mesh = new THREE.Mesh(geometry, material);
+            const indoor = Boolean(key) && indoorKeys.has(key);
+            const tone = indoor ? 'indoor' : 'base';
+            const mesh = new THREE.Mesh(geometry, buildingMaterials[tone]);
             mesh.matrixAutoUpdate = false;
             mesh.updateMatrix();
             mesh.updateMatrixWorld(true);
             scene.add(mesh);
-            buildings.push({
+            const record = {
                 data: item,
                 mesh,
-                material,
-                indoor: Boolean(key) && indoorKeys.has(key),
+                localBox,
+                worldBox,
+                indoor,
                 key,
+                tone,
                 samplePoints: buildingSamplePoints(item),
                 groundZ: 0,
                 resolved: false
-            });
+            };
+            buildings.push(record);
+            meshToBuilding.set(mesh, record);
         }
         if (pendingTrees) {
             const queued = pendingTrees;
             pendingTrees = null;
             addTrees(queued);
         }
+        if (routeLines.length)
+            updateRouteOverlay();
         setOpacity(opacity);
         applyColours();
         elevationsSettled = false;
@@ -372,14 +539,18 @@ export function createMap3d(options) {
     // --- fading in and out ----------------------------------------------
     function setOpacity(value) {
         opacity = value;
-        const transparent = opacity < 1;
-        for (const { material } of buildings) {
+        const transparent = opacity < 0.999;
+        for (const material of allBuildingMaterials) {
             if (material.transparent !== transparent) {
                 material.transparent = transparent;
+                material.depthWrite = !transparent;
                 material.needsUpdate = true;
             }
             material.opacity = opacity;
         }
+        routeOverlayMaterial.opacity = ROUTE_HIDDEN_OPACITY * opacity;
+        if (routeOverlayMesh)
+            routeOverlayMesh.visible = opacity > 0.001;
         treesLayer?.setOpacity(opacity);
         applyOutlineOpacity();
         map.triggerRepaint();
@@ -400,15 +571,31 @@ export function createMap3d(options) {
             return ['literal', scaleOffsets(value[1], k)];
         return value.map(item => scaleOffsets(item, k));
     };
-    function applyOutlineOpacity() {
+    // Quantize MapLibre paint updates during 2D<->3D fades so we don't trigger MapLibre's
+    // terrain RTT cache invalidation (`freeRtt`) 60 times/second, and hide outline layers in full 3D.
+    let lastOutlineFlat = -1;
+    let outlinesHidden = false;
+    function applyOutlineOpacity(force = false) {
         if (!loaded)
             return;
-        const flat = 1 - opacity;
-        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
-        map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
-        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
-        if (map.getLayer(HILLSHADE_LAYER))
-            map.setPaintProperty(HILLSHADE_LAYER, 'hillshade-exaggeration', 0.28 * opacity);
+        const rawFlat = 1 - opacity;
+        const flat = rawFlat <= 0.001 ? 0 : rawFlat >= 0.999 ? 1 : Math.round(rawFlat * 6) / 6;
+        if (!force && flat === lastOutlineFlat)
+            return;
+        lastOutlineFlat = flat;
+        const hideOutlines = flat === 0;
+        if (force || hideOutlines !== outlinesHidden) {
+            outlinesHidden = hideOutlines;
+            const vis = hideOutlines ? 'none' : 'visible';
+            map.setLayoutProperty('outlines3d-fill', 'visibility', vis);
+            map.setLayoutProperty('outlines3d-line', 'visibility', vis);
+            map.setLayoutProperty('pedways3d', 'visibility', vis);
+        }
+        if (!hideOutlines) {
+            map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
+            map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
+            map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
+        }
         for (const { id, value } of translated)
             map.setPaintProperty(id, 'fill-translate', scaleOffsets(value, flat));
     }
@@ -441,19 +628,32 @@ export function createMap3d(options) {
     }
     // --- picking --------------------------------------------------------
     const raycaster = new THREE.Raycaster();
-    const meshes = () => buildings.map(building => building.mesh);
-    const byMesh = (object) => buildings.find(building => building.mesh === object);
+    const pickNear = new THREE.Vector3();
+    const pickFar = new THREE.Vector3();
+    const pickCandidates = [];
+    function intersectBuildings() {
+        pickCandidates.length = 0;
+        const ray = raycaster.ray;
+        for (let i = 0; i < buildings.length; i++) {
+            const b = buildings[i];
+            if (ray.intersectsBox(b.worldBox))
+                pickCandidates.push(b.mesh);
+        }
+        if (!pickCandidates.length)
+            return undefined;
+        return raycaster.intersectObjects(pickCandidates, false)[0];
+    }
     /** The building under a screen point: the nearest mesh along the camera ray. */
     function pick(point) {
         if (!haveMatrix || !buildings.length || opacity <= 0.001)
             return null;
         const canvas = map.getCanvas();
         const x = (point.x / canvas.clientWidth) * 2 - 1, y = 1 - (point.y / canvas.clientHeight) * 2;
-        const near = new THREE.Vector3(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
-        const far = new THREE.Vector3(x, y, 1).applyMatrix4(camera.projectionMatrixInverse);
-        raycaster.set(near, far.sub(near).normalize());
-        const hit = raycaster.intersectObjects(meshes(), false)[0];
-        const building = hit && byMesh(hit.object);
+        pickNear.set(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
+        pickFar.set(x, y, 1).applyMatrix4(camera.projectionMatrixInverse);
+        raycaster.set(pickNear, pickFar.sub(pickNear).normalize());
+        const hit = intersectBuildings();
+        const building = hit && meshToBuilding.get(hit.object);
         return building ? { building, lngLat: toLngLat(hit.point.x, hit.point.y) } : null;
     }
     /** The building whose footprint contains a point: cast straight down onto its roof. */
@@ -461,9 +661,11 @@ export function createMap3d(options) {
         if (!origin)
             return undefined;
         const at = toModel(lon, lat);
-        raycaster.set(new THREE.Vector3(at.x, at.y, 2000), new THREE.Vector3(0, 0, -1));
-        const hit = raycaster.intersectObjects(meshes(), false)[0];
-        return hit && byMesh(hit.object);
+        pickNear.set(at.x, at.y, 2000);
+        pickFar.set(0, 0, -1);
+        raycaster.set(pickNear, pickFar);
+        const hit = intersectBuildings();
+        return hit && meshToBuilding.get(hit.object);
     }
     // --- colours --------------------------------------------------------
     let hovered = null;
@@ -474,13 +676,17 @@ export function createMap3d(options) {
         const key = normalizeName(target.name);
         return (key && buildings.find(building => building.key === key)) || buildingAt(target.lat, target.lon);
     };
+    const updateBuildingMaterial = (building) => {
+        const nextMat = building === hovered ? hoveredMaterials[building.tone] : buildingMaterials[building.tone];
+        if (building.mesh.material !== nextMat)
+            building.mesh.material = nextMat;
+    };
     function applyColours() {
         const start = resolve(targets.start), end = resolve(targets.end);
         for (const building of buildings) {
-            const colour = building === end ? COLORS.end : building === start ? COLORS.start
-                : building.indoor ? COLORS.indoor : COLORS.base;
-            building.material.color.set(colour);
-            building.material.emissive.setHex(building === hovered ? HOVER_EMISSIVE : 0);
+            building.tone = building === end ? 'end' : building === start ? 'start'
+                : building.indoor ? 'indoor' : 'base';
+            updateBuildingMaterial(building);
         }
         map.triggerRepaint();
     }
@@ -489,30 +695,52 @@ export function createMap3d(options) {
     tip.className = 'map3d-tip';
     tip.hidden = true;
     container.appendChild(tip);
-    let pending = null;
-    const hover = (event) => {
-        const hit = event ? pick(event.point) : null;
+    let pendingPoint = null;
+    const hover = (point) => {
+        if (point && map.isMoving()) {
+            tip.hidden = true;
+            return;
+        }
+        const hit = point ? pick(point) : null;
         const building = hit?.building.data.name ? hit.building : null;
         if (building !== hovered) {
+            const prev = hovered;
             hovered = building;
-            applyColours();
+            if (prev)
+                updateBuildingMaterial(prev);
+            if (hovered)
+                updateBuildingMaterial(hovered);
+            map.triggerRepaint();
         }
         map.getCanvas().style.cursor = building ? 'pointer' : '';
-        if (!building || !event) {
+        if (!building || !point) {
             tip.hidden = true;
             return;
         }
         tip.textContent = building.indoor ? `${building.data.name} · Indoor map` : building.data.name;
-        tip.style.transform = `translate(${Math.round(event.point.x)}px, ${Math.round(event.point.y) - 14}px) translate(-50%, -100%)`;
+        tip.style.transform = `translate(${Math.round(point.x)}px, ${Math.round(point.y) - 14}px) translate(-50%, -100%)`;
         tip.hidden = false;
     };
-    map.on('mousemove', event => {
-        if (!pending)
-            requestAnimationFrame(() => { const next = pending; pending = null; hover(next); });
-        pending = event;
+    // Attach hover directly on the canvas and stop bubble-phase mousemove propagation when no
+    // mouse button is pressed: prevents MapLibre's BlockableMapEventHandler from running
+    // map.unproject() -> terrain.pointCoordinate() -> synchronous gl.readPixels() on every mousemove!
+    const canvasEl = map.getCanvas();
+    canvasEl.addEventListener('mousemove', event => {
+        if (event.buttons === 0) {
+            event.stopPropagation();
+            const next = { x: event.offsetX, y: event.offsetY };
+            if (!pendingPoint) {
+                requestAnimationFrame(() => {
+                    const pt = pendingPoint;
+                    pendingPoint = null;
+                    hover(pt);
+                });
+            }
+            pendingPoint = next;
+        }
     });
-    map.on('mouseout', () => { pending = null; hover(null); });
-    map.on('movestart', () => { tip.hidden = true; });
+    canvasEl.addEventListener('mouseleave', () => { pendingPoint = null; hover(null); });
+    map.on('movestart', () => { pendingPoint = null; tip.hidden = true; });
     map.on('click', event => {
         const hit = pick(event.point);
         if (hit) {
@@ -527,6 +755,13 @@ export function createMap3d(options) {
     // --- style, route and markers --------------------------------------
     let routeData = routeGeoJSON([]);
     let loaded = false;
+    function syncRouteLayerVisibility() {
+        if (!loaded)
+            return;
+        const vis = routeData.features.length ? 'visible' : 'none';
+        map.setLayoutProperty('route3d-casing', 'visibility', vis);
+        map.setLayoutProperty('route3d-line', 'visibility', vis);
+    }
     map.on('load', () => {
         loaded = true;
         const style = map.getStyle();
@@ -541,33 +776,16 @@ export function createMap3d(options) {
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint)
                 translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
-        // Free AWS Terrarium DEM: separate sources for 3D terrain and hillshade
-        // avoid MapLibre's shared-source quality warning while sharing HTTP cache.
-        const demSpec = {
+        // Single AWS Terrarium DEM source (z14 maxzoom) — avoids dual-DEM decoding and
+        // offscreen hillshade passes so terrain stays responsive at 60 FPS.
+        map.addSource(TERRAIN_SOURCE, {
             type: 'raster-dem',
             tiles: TERRAIN_TILES,
             encoding: 'terrarium',
             tileSize: 256,
-            maxzoom: 15,
+            maxzoom: TERRAIN_MAX_ZOOM,
             bounds: TERRAIN_BOUNDS
-        };
-        map.addSource(TERRAIN_SOURCE, demSpec);
-        map.addSource(HILLSHADE_SOURCE, demSpec);
-        const hillshadeBefore = style.layers.find(item => item.type === 'symbol'
-            || ('source-layer' in item && (item['source-layer'] === 'building' || item['source-layer'] === 'transportation')))?.id ?? firstSymbol;
-        map.addLayer({
-            id: HILLSHADE_LAYER,
-            type: 'hillshade',
-            source: HILLSHADE_SOURCE,
-            paint: {
-                'hillshade-exaggeration': 0,
-                'hillshade-illumination-direction': 230,
-                'hillshade-illumination-anchor': 'map',
-                'hillshade-shadow-color': '#5c6b5e',
-                'hillshade-highlight-color': '#fffdf7',
-                'hillshade-accent-color': '#7d8a7b'
-            }
-        }, hillshadeBefore);
+        });
         try {
             map.setSky({
                 'sky-color': '#bdd9f2',
@@ -590,17 +808,15 @@ export function createMap3d(options) {
             paint: { 'line-color': ['case', ['get', 'mapped'], '#2c7a56', '#b2c2ba'], 'line-width': ['case', ['get', 'mapped'], 1.6, 1.1] } }, firstSymbol);
         map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'], layout: round,
             paint: { 'line-color': '#2d7a5b', 'line-width': 2.5, 'line-dasharray': [1.6, 2] } }, firstSymbol);
-        applyOutlineOpacity();
+        applyOutlineOpacity(true);
         map.addSource('route3d', { type: 'geojson', data: routeData });
-        const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round' } };
-        // The route sits on the ground below the buildings, so walls hide it naturally...
+        const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round', visibility: 'none' } };
+        // All ground route layers stay before `firstSymbol` so MapLibre keeps strictly 1 RTT stack.
+        // Hidden/indoor route dashes are rendered inside the Three.js custom layer above buildings.
         map.addLayer({ ...line, id: 'route3d-casing', paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.92 } }, firstSymbol);
         map.addLayer({ ...line, id: 'route3d-line', paint: { 'line-color': ROUTE_COLOR, 'line-width': 5 } }, firstSymbol);
+        syncRouteLayerVisibility();
         map.addLayer(layer, firstSymbol);
-        // ...and a faint dashed copy above everything shows the parts that run
-        // indoors or behind a building (MapLibre draws layers above 3D ones without depth).
-        map.addLayer({ ...line, id: 'route3d-hidden', layout: { 'line-join': 'round', 'line-cap': 'butt' },
-            paint: { 'line-color': ROUTE_COLOR, 'line-width': 3, 'line-opacity': 0.55, 'line-dasharray': [1.2, 1.4] } });
         if (terrainActive)
             setTerrainEnabled(true);
     });
@@ -610,8 +826,10 @@ export function createMap3d(options) {
         if (!elevationsSettled) {
             scheduleElevationSync(false);
         }
-        else if (event.isSourceLoaded && Math.floor(map.getZoom()) > lastRefinedZoom) {
-            scheduleElevationSync(true);
+        else if (event.isSourceLoaded) {
+            const targetZoom = Math.min(TERRAIN_MAX_ZOOM, Math.floor(map.getZoom()));
+            if (targetZoom > lastRefinedZoom)
+                scheduleElevationSync(true);
         }
     });
     map.on('terrain', () => {
@@ -768,9 +986,14 @@ export function createMap3d(options) {
                 map.getSource('outlines3d')?.setData(outlineData);
         },
         setRoute(lines) {
+            routeLines = lines;
             routeData = routeGeoJSON(lines);
-            if (loaded)
+            if (loaded) {
                 map.getSource('route3d')?.setData(routeData);
+                syncRouteLayerVisibility();
+            }
+            updateRouteOverlay();
+            map.triggerRepaint();
         },
         setMarkers(start, end) {
             for (const [marker, point] of [[markers.start, start], [markers.end, end]]) {

@@ -20,6 +20,23 @@ export const TREE_PALETTE = [
     '#886974' // 13: purple-leaf chokecherry / crabapple muted accent
 ];
 export const TREE_FLAG_PALE_BARK = 1;
+/** Afternoon south-west sun vector in model space (matches map3d.mts directional sun). */
+export const SUN_DIRECTION = { x: -0.45, y: -0.7, z: 1.0 };
+const SHADOW_AXIS_LEN = Math.hypot(-SUN_DIRECTION.x, -SUN_DIRECTION.y);
+const SHADOW_DIR_X = -SUN_DIRECTION.x / SHADOW_AXIS_LEN;
+const SHADOW_DIR_Y = -SUN_DIRECTION.y / SHADOW_AXIS_LEN;
+const SHADOW_ANGLE_RAD = Math.atan2(SHADOW_DIR_Y, SHADOW_DIR_X);
+/** Project a tree's soft ground shadow along the direction opposite the afternoon SW sun. */
+export function computeTreeShadowProjection(height, radius) {
+    const castDist = Math.min(radius * 0.72, height * 0.16);
+    return {
+        offsetX: SHADOW_DIR_X * castDist,
+        offsetY: SHADOW_DIR_Y * castDist,
+        scaleAlong: radius * 1.26,
+        scaleAcross: radius * 1.04,
+        angleRad: SHADOW_ANGLE_RAD
+    };
+}
 const ARCHETYPE_SET = new Set(TREE_ARCHETYPES);
 const SPRUCE_GENERA = new Set(['picea', 'abies', 'pseudotsuga', 'thuja', 'juniperus', 'tsuga']);
 const PINE_GENERA = new Set(['pinus', 'larix']);
@@ -102,13 +119,15 @@ export function classifyTreeColorIndex(archetype, genus, speciesBotanical, speci
             return bit === 0 ? 6 : 7;
     }
 }
+// Calibrated to true-to-scale UAlberta campus tree heights & crown radii
+// relative to real campus buildings (2-4 story buildings ~10-18 m, HUB/CAB ~25-34 m).
 const ALLOMETRY = {
-    elm: { defaultDbh: 38, hCoeff: 2.60, hExp: 0.46, rCoeff: 0.85, rExp: 0.51, minH: 4.5, maxH: 24.0, minR: 2.0, maxR: 9.5 },
-    spruce: { defaultDbh: 30, hCoeff: 2.50, hExp: 0.49, rCoeff: 0.55, rExp: 0.45, minH: 3.5, maxH: 23.0, minR: 1.4, maxR: 4.8 },
-    pine: { defaultDbh: 28, hCoeff: 2.40, hExp: 0.47, rCoeff: 0.65, rExp: 0.47, minH: 3.5, maxH: 22.0, minR: 1.5, maxR: 5.8 },
-    broadleaf: { defaultDbh: 30, hCoeff: 2.30, hExp: 0.46, rCoeff: 0.78, rExp: 0.49, minH: 3.8, maxH: 22.0, minR: 1.7, maxR: 8.2 },
-    poplar: { defaultDbh: 28, hCoeff: 2.70, hExp: 0.48, rCoeff: 0.52, rExp: 0.46, minH: 4.0, maxH: 24.0, minR: 1.5, maxR: 5.0 },
-    ornamental: { defaultDbh: 18, hCoeff: 1.65, hExp: 0.42, rCoeff: 0.72, rExp: 0.45, minH: 3.5, maxH: 10.5, minR: 1.5, maxR: 4.8 }
+    elm: { defaultDbh: 36, hCoeff: 2.45, hExp: 0.40, rCoeff: 0.88, rExp: 0.40, minH: 5.0, maxH: 14.5, minR: 2.0, maxR: 4.8 },
+    spruce: { defaultDbh: 28, hCoeff: 2.20, hExp: 0.42, rCoeff: 0.62, rExp: 0.37, minH: 4.0, maxH: 13.0, minR: 1.3, maxR: 3.0 },
+    pine: { defaultDbh: 26, hCoeff: 2.15, hExp: 0.41, rCoeff: 0.68, rExp: 0.37, minH: 4.0, maxH: 12.8, minR: 1.4, maxR: 3.1 },
+    broadleaf: { defaultDbh: 28, hCoeff: 2.25, hExp: 0.39, rCoeff: 0.80, rExp: 0.39, minH: 4.5, maxH: 12.5, minR: 1.7, maxR: 4.4 },
+    poplar: { defaultDbh: 26, hCoeff: 2.50, hExp: 0.39, rCoeff: 0.56, rExp: 0.36, minH: 4.5, maxH: 13.2, minR: 1.2, maxR: 2.7 },
+    ornamental: { defaultDbh: 16, hCoeff: 1.75, hExp: 0.36, rCoeff: 0.82, rExp: 0.35, minH: 3.2, maxH: 7.0, minR: 1.4, maxR: 3.1 }
 };
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 const round1 = (value) => Math.round(value * 10) / 10;

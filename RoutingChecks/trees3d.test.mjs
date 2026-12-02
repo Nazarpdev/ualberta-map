@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import {
+    SUN_DIRECTION,
     TREE_ARCHETYPES,
     TREE_FLAG_PALE_BARK,
     TREE_PALETTE,
     classifyTreeArchetype,
     classifyTreeColorIndex,
+    computeTreeShadowProjection,
     deterministicTreeVariation,
     estimateTreeDimensions,
     hasPaleBark,
@@ -51,27 +53,45 @@ test('species colour variants and pale bark detection work', () => {
     assert.equal(hasPaleBark('Picea', 'Picea glauca', 'White Spruce'), false);
 });
 
-test('DBH allometry produces realistic heights, crown radii, and clamping', () => {
+test('DBH allometry produces true-to-scale campus heights, crown radii, and clamping', () => {
     const matureElm = estimateTreeDimensions(70, 'elm');
-    assert.ok(matureElm.height >= 16 && matureElm.height <= 21, `mature elm height ${matureElm.height}`);
-    assert.ok(matureElm.radius >= 6.5 && matureElm.radius <= 8.5, `mature elm radius ${matureElm.radius}`);
+    assert.ok(matureElm.height >= 12.0 && matureElm.height <= 14.5, `mature elm height ${matureElm.height}`);
+    assert.ok(matureElm.radius >= 4.2 && matureElm.radius <= 4.8, `mature elm radius ${matureElm.radius}`);
+
+    const typicalBroadleaf = estimateTreeDimensions(32, 'broadleaf');
+    assert.ok(typicalBroadleaf.height >= 7.5 && typicalBroadleaf.height <= 11.5, `broadleaf height ${typicalBroadleaf.height}`);
+    assert.ok(typicalBroadleaf.radius >= 2.6 && typicalBroadleaf.radius <= 4.2, `broadleaf radius ${typicalBroadleaf.radius}`);
+
+    const matureSpruce = estimateTreeDimensions(36, 'spruce');
+    assert.ok(matureSpruce.height >= 8.5 && matureSpruce.height <= 12.5, `spruce height ${matureSpruce.height}`);
+    assert.ok(matureSpruce.radius >= 1.8 && matureSpruce.radius <= 3.0, `spruce radius ${matureSpruce.radius}`);
 
     const crabapple = estimateTreeDimensions(25, 'ornamental');
-    assert.ok(crabapple.height >= 5.5 && crabapple.height <= 7.5, `crabapple height ${crabapple.height}`);
-    assert.ok(crabapple.radius >= 2.5 && crabapple.radius <= 3.8, `crabapple radius ${crabapple.radius}`);
+    assert.ok(crabapple.height >= 4.5 && crabapple.height <= 6.5, `crabapple height ${crabapple.height}`);
+    assert.ok(crabapple.radius >= 2.0 && crabapple.radius <= 3.0, `crabapple radius ${crabapple.radius}`);
 
-    // Extreme values stay cleanly clamped.
+    // Extreme values stay cleanly clamped to campus-realistic ceilings.
     const tiny = estimateTreeDimensions(1, 'spruce');
-    assert.ok(tiny.height >= 3.5 && tiny.radius >= 1.4);
+    assert.ok(tiny.height >= 4.0 && tiny.radius >= 1.3);
     const huge = estimateTreeDimensions(500, 'elm');
-    assert.ok(huge.height <= 24.0 && huge.radius <= 9.5);
+    assert.ok(huge.height <= 14.5 && huge.radius <= 4.8);
     const hugeOrnamental = estimateTreeDimensions(200, 'ornamental');
-    assert.ok(hugeOrnamental.height <= 10.5 && hugeOrnamental.radius <= 4.8);
+    assert.ok(hugeOrnamental.height <= 7.0 && hugeOrnamental.radius <= 3.1);
 
     // Missing or invalid DBH falls back gracefully to archetype default.
     const fallback = estimateTreeDimensions(null, 'broadleaf');
     assert.deepEqual(fallback, estimateTreeDimensions(NaN, 'broadleaf'));
-    assert.ok(fallback.height >= 8 && fallback.height <= 14);
+    assert.ok(fallback.height >= 7.5 && fallback.height <= 10.5);
+});
+
+test('ground shadow projection casts away from the SW afternoon sun with soft elliptical stretch', () => {
+    const proj = computeTreeShadowProjection(10.0, 3.6);
+    // Opposite SW sun (-0.45, -0.7) => positive NE offset (+X, +Y).
+    assert.ok(proj.offsetX > 0 && proj.offsetY > 0, `expected NE shadow offset, got (${proj.offsetX}, ${proj.offsetY})`);
+    // Dot product with horizontal sun vector must be strictly negative.
+    assert.ok(proj.offsetX * SUN_DIRECTION.x + proj.offsetY * SUN_DIRECTION.y < 0);
+    assert.ok(proj.scaleAlong > proj.scaleAcross && proj.scaleAcross >= 3.6);
+    assert.ok(Math.hypot(proj.offsetX, proj.offsetY) <= 3.6 * 0.75);
 });
 
 test('deterministic tree variation is stable and bounded', () => {
@@ -162,9 +182,9 @@ function loadCampusBuildingPolygons() {
 }
 
 const treesUrl = new URL('../MapApp/wwwroot/3d/campus-trees.json', import.meta.url);
-const TRIS_PER_ARCHETYPE = { elm: 50, spruce: 46, pine: 46, broadleaf: 50, poplar: 50, ornamental: 42 };
+const TRIS_PER_ARCHETYPE = { elm: 238, spruce: 206, pine: 216, broadleaf: 226, poplar: 192, ornamental: 184 };
 
-test('generated campus-trees.json is compact, lean, on-campus, and free of roof collisions', {
+test('generated campus-trees.json is compact, true-to-scale, on-campus, and free of roof collisions', {
     skip: !existsSync(treesUrl) && 'campus-trees.json not built'
 }, () => {
     const sizeBytes = statSync(treesUrl).size;
@@ -181,6 +201,7 @@ test('generated campus-trees.json is compact, lean, on-campus, and free of roof 
 
     const archetypes = new Set();
     const sources = new Set();
+    const byArchetype = new Map(TREE_ARCHETYPES.map(a => [a, { heights: [], radii: [] }]));
     const buildings = loadCampusBuildingPolygons();
     let roofHits = 0;
     let mainQuadCount = 0;
@@ -190,11 +211,13 @@ test('generated campus-trees.json is compact, lean, on-campus, and free of roof 
         // Strictly inside tight campus + river-valley top-edge rim bounds (no Windsor Park/Garneau/valley-floor sprawl).
         assert.ok(tree.lon >= -113.5345 && tree.lon <= -113.5145, `lon outside tight campus mask: ${tree.lon}`);
         assert.ok(tree.lat >= 53.5165 && tree.lat <= 53.5315, `lat outside tight campus+rim mask: ${tree.lat}`);
-        assert.ok(tree.height >= 3.5 && tree.height <= 24.0, `height out of range: ${tree.height}`);
-        assert.ok(tree.radius >= 1.4 && tree.radius <= 9.5, `radius out of range: ${tree.radius}`);
+        assert.ok(tree.height >= 3.2 && tree.height <= 14.5, `height out of true-to-scale range: ${tree.height}`);
+        assert.ok(tree.radius >= 1.2 && tree.radius <= 4.8, `radius out of true-to-scale range: ${tree.radius}`);
         archetypes.add(tree.archetype);
         sources.add(tree.source);
-        totalTriangles += TRIS_PER_ARCHETYPE[tree.archetype];
+        byArchetype.get(tree.archetype).heights.push(tree.height);
+        byArchetype.get(tree.archetype).radii.push(tree.radius);
+        totalTriangles += TRIS_PER_ARCHETYPE[tree.archetype] + 2; // sculpted archetype + ground shadow quad
 
         if (tree.lat >= 53.5255 && tree.lat <= 53.5285 && tree.lon >= -113.527 && tree.lon <= -113.522) {
             mainQuadCount++;
@@ -209,11 +232,32 @@ test('generated campus-trees.json is compact, lean, on-campus, and free of roof 
         }
     }
 
+    const median = arr => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+    assert.ok(median(byArchetype.get('elm').heights) <= 12.0, 'elm median height should be <= 12 m');
+    assert.ok(median(byArchetype.get('elm').radii) <= 4.3, 'elm median radius should be <= 4.3 m');
+    assert.ok(median(byArchetype.get('broadleaf').heights) <= 10.5, 'broadleaf median height should be <= 10.5 m');
+    assert.ok(median(byArchetype.get('ornamental').heights) <= 6.2, 'ornamental median height should be <= 6.2 m');
+
     assert.equal(roofHits, 0, `${roofHits} trees fell inside campus building footprints`);
     assert.ok(mainQuadCount >= 25, `expected >= 25 trees in Main Quad area, got ${mainQuadCount}`);
-    assert.ok(totalTriangles < 45_000, `total tree triangles ${totalTriangles} exceeds 45,000 budget`);
+    assert.ok(totalTriangles >= 100_000 && totalTriangles <= 200_000, `sculpted GPU-instanced triangles ${totalTriangles} outside expected 100k..200k range`);
     for (const arch of TREE_ARCHETYPES) assert.ok(archetypes.has(arch), `missing archetype ${arch}`);
     assert.ok(sources.has('edmonton'), 'missing City of Edmonton campus-perimeter trees');
     assert.ok(sources.has('campus-canopy'), 'missing aerial-detected on-campus trees');
     assert.ok(sources.has('rim-woodland'), 'missing river-valley top-edge rim trees');
+});
+
+test('3D rendering modules enforce single RTT stack, AO vertex colors, and terrain-hugging ground shadows', () => {
+    const map3dJs = readFileSync(new URL('../MapApp/wwwroot/map3d.mjs', import.meta.url), 'utf8');
+    const trees3dJs = readFileSync(new URL('../MapApp/wwwroot/trees3d.mjs', import.meta.url), 'utf8');
+
+    // No redundant dual-DEM hillshade source or post-symbol route3d-hidden RTT stack splitter.
+    assert.ok(!map3dJs.includes('hillshade-dem'), 'hillshade-dem dual raster-dem source should be removed');
+    assert.ok(!map3dJs.includes('terrain-hillshade'), 'terrain-hillshade layer should be removed');
+    assert.ok(!map3dJs.includes('route3d-hidden'), 'post-symbol route3d-hidden MapLibre layer must not split RTT stacks');
+
+    // Sculpted trees use smooth shading, baked vertex AO, strict bound normalization, and instanced ground shadows.
+    assert.ok(trees3dJs.includes('vertexColors'), 'trees3d must enable vertexColors for baked AO');
+    assert.ok(trees3dJs.includes('normalizePartsBounds'), 'trees3d must strictly normalize archetype bounds to <= 1.0');
+    assert.ok(trees3dJs.includes('createGroundShadowTexture'), 'trees3d must render soft instanced ground shadows');
 });

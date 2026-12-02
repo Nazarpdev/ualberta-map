@@ -111,12 +111,12 @@ BROADLEAF_GENERA = {
 
 # Must stay in sync with MapApp/client/trees3d-data.mts ALLOMETRY.
 ALLOMETRY = {
-    'elm':        (38.0, 2.60, 0.46, 0.85, 0.51, 4.5, 24.0, 2.0, 9.5),
-    'spruce':     (30.0, 2.50, 0.49, 0.55, 0.45, 3.5, 23.0, 1.4, 4.8),
-    'pine':       (28.0, 2.40, 0.47, 0.65, 0.47, 3.5, 22.0, 1.5, 5.8),
-    'broadleaf':  (30.0, 2.30, 0.46, 0.78, 0.49, 3.8, 22.0, 1.7, 8.2),
-    'poplar':     (28.0, 2.70, 0.48, 0.52, 0.46, 4.0, 24.0, 1.5, 5.0),
-    'ornamental': (18.0, 1.65, 0.42, 0.72, 0.45, 3.5, 10.5, 1.5, 4.8),
+    'elm':        (36.0, 2.45, 0.40, 0.88, 0.40, 5.0, 14.5, 2.0, 4.8),
+    'spruce':     (28.0, 2.20, 0.42, 0.62, 0.37, 4.0, 13.0, 1.3, 3.0),
+    'pine':       (26.0, 2.15, 0.41, 0.68, 0.37, 4.0, 12.8, 1.4, 3.1),
+    'broadleaf':  (28.0, 2.25, 0.39, 0.80, 0.39, 4.5, 12.5, 1.7, 4.4),
+    'poplar':     (26.0, 2.50, 0.39, 0.56, 0.36, 4.5, 13.2, 1.2, 2.7),
+    'ornamental': (16.0, 1.75, 0.36, 0.82, 0.35, 3.2, 7.0,  1.4, 3.1),
 }
 
 # Authentic North Saskatchewan River Valley escarpment rim species mix.
@@ -709,7 +709,7 @@ def detect_aerial_canopy_trees(search_geom, exclusion_geom, existing_grid, min_s
             else:
                 _, genus, botanical, common = pick_from_mix(CAMPUS_SHADE_MIX, u_sp)
             # Map detected canopy radius cleanly to realistic DBH (cm) for allometry.
-            dbh = max(14.0, min(68.0, (est_radius * 8.2) + (u_sz - 0.5) * 10.0))
+            dbh = max(12.0, min(56.0, (est_radius * 7.2) + (u_sz - 0.5) * 9.0))
 
         detected.append((lon, lat, genus, botanical, common, dbh))
     return detected
@@ -827,8 +827,8 @@ def main():
             return False
         archetype = classify_archetype(genus, botanical, common)
         height, radius = estimate_dimensions(dbh_cm, archetype)
-        if height_override is not None and math.isfinite(height_override) and 3.0 <= height_override <= 26.0:
-            height = round(max(3.5, min(24.0, height_override)), 1)
+        if height_override is not None and math.isfinite(height_override) and 3.0 <= height_override <= 20.0:
+            height = round(max(3.2, min(14.5, height_override)), 1)
         bit = int(deterministic_unit(('tone', round(lon, 6), round(lat, 6))) * 2)
         color_idx = classify_color_index(archetype, genus, botanical, common, bit)
         pale = has_pale_bark(genus, botanical, common)
@@ -1002,10 +1002,10 @@ def main():
         print(f'Coverage split: {on_core} inside core campus hull, {on_rim} on river-valley top rim')
         for name, pred in zones.items():
             print(f'  {name}: {sum(1 for r in records if pred(r))}')
-        # Exact triangle budget matching MapApp/client/trees3d.mts low-poly archetypes:
-        tris_per_arch = {'elm': 50, 'spruce': 46, 'pine': 46, 'broadleaf': 50, 'poplar': 50, 'ornamental': 42}
-        total_tris = sum(count * tris_per_arch[arch] for arch, count in by_arch.items())
-        print(f'Estimated total rendered tree triangles: {total_tris:,}')
+        # Exact triangle budget matching MapApp/client/trees3d.mts sculpted archetypes (+2 tris/tree shadow quad):
+        tris_per_arch = {'elm': 238, 'spruce': 206, 'pine': 216, 'broadleaf': 226, 'poplar': 192, 'ornamental': 184}
+        total_tris = sum(count * (tris_per_arch[arch] + 2) for arch, count in by_arch.items())
+        print(f'Estimated total rendered tree triangles (incl. ground shadows): {total_tris:,}')
         print('Top 15 species:')
         for name, count in species_counts.most_common(15):
             print(f'  {count:4d}  {name}')
