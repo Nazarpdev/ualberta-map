@@ -1,6 +1,7 @@
-/** Instanced 3D botanical tree meshes for the MapLibre/Three.js campus view.
- *  Builds 6 sculpted low-poly archetypes (trunk + foliage per archetype = 12 draw calls
- *  for thousands of trees), with deterministic rotation, subtle lean and species tints. */
+/** Ultra-lightweight instanced 3D botanical tree meshes for the MapLibre/Three.js
+ *  campus view. Builds 6 distinct sculpted low-poly archetypes (~42-50 tris/tree,
+ *  < 35K triangles total across campus, 12 instanced draw calls) with deterministic
+ *  rotation, subtle lean, species tints, and settled terrain-elevation caching. */
 import * as THREE from 'three';
 import { TREE_ARCHETYPES, deterministicTreeVariation } from './trees3d-data.mjs';
 const BARK_STANDARD = new THREE.Color('#6b5848');
@@ -10,12 +11,9 @@ const BARK_PALE = new THREE.Color('#c5c0b5'); // Paper Birch & Trembling Aspen
 // sloped river-valley terrain never hover above the DEM surface.
 const ROOT_DEPTH = -0.16;
 const ELEV_EPSILON = 0.05; // metres; skip redundant GPU matrix uploads below 5 cm
-/** Merge non-indexed geometries into one flat-shaded BufferGeometry (no external addons). */
+/** Merge geometries into one flat-shaded non-indexed BufferGeometry (no external addons). */
 function mergeGeometries(parts) {
-    const normalized = parts.map(part => {
-        const g = part.index ? part.toNonIndexed() : part;
-        return g;
-    });
+    const normalized = parts.map(part => (part.index ? part.toNonIndexed() : part));
     let totalFloats = 0;
     for (const g of normalized) {
         const attr = g.getAttribute('position');
@@ -38,31 +36,42 @@ function mergeGeometries(parts) {
     merged.computeBoundingSphere();
     return merged;
 }
-/** Create a Z-up tapered cylinder spanning [z0, z1] with optional tilt along (tiltX, tiltY). */
-function makeLimb(z0, z1, rBottom, rTop, radialSegments = 6, dx = 0, dy = 0) {
-    const dz = z1 - z0;
-    const length = Math.hypot(dx, dy, dz);
-    const geom = new THREE.CylinderGeometry(rTop, rBottom, length, radialSegments, 1);
-    // CylinderGeometry is Y-up; align +Y with the segment vector (dx, dy, dz).
-    const dir = new THREE.Vector3(dx, dy, dz).normalize();
-    const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-    geom.applyQuaternion(quat);
-    geom.translate(dx * 0.5, dy * 0.5, z0 + dz * 0.5);
+/** 5-sided open tapered Z-up trunk (10 triangles). */
+function makeTrunk(z0, z1, rBottom, rTop) {
+    const height = z1 - z0;
+    const geom = new THREE.CylinderGeometry(rTop, rBottom, height, 5, 1, true);
+    geom.rotateX(Math.PI / 2);
+    geom.translate(0, 0, z0 + height * 0.5);
     return geom;
 }
-/** Create a Z-up conical whorl spanning [z0, z1]. */
-function makeConeWhorl(z0, z1, rBottom, rTop, radialSegments = 7, twist = 0) {
+/** 6-sided closed Z-up conical whorl (12 triangles). */
+function makeConeWhorl(z0, z1, radius, twist = 0) {
     const height = z1 - z0;
-    const geom = new THREE.CylinderGeometry(rTop, rBottom, height, radialSegments, 1);
+    const geom = new THREE.ConeGeometry(radius, height, 6, 1, false);
     geom.rotateX(Math.PI / 2);
     if (twist)
         geom.rotateZ(twist);
     geom.translate(0, 0, z0 + height * 0.5);
     return geom;
 }
-/** Create an organic faceted lobe (dodecahedron) scaled by (rx, ry, rz) at (cx, cy, cz). */
-function makeLobe(cx, cy, cz, rx, ry, rz, rotZ = 0, rotX = 0) {
-    const geom = new THREE.DodecahedronGeometry(1, 0);
+/** 6-sided faceted bipyramid tuft (12 triangles) for pine boughs & ornamental accents. */
+function makeBipyramid(cx, cy, cz, rx, ry, rzTop, rzBot, twist = 0) {
+    const top = new THREE.ConeGeometry(1, rzTop, 6, 1, true);
+    top.rotateX(Math.PI / 2);
+    top.translate(0, 0, rzTop * 0.5);
+    const bot = new THREE.ConeGeometry(1, rzBot, 6, 1, true);
+    bot.rotateX(-Math.PI / 2);
+    bot.translate(0, 0, -rzBot * 0.5);
+    const merged = mergeGeometries([top, bot]);
+    if (twist)
+        merged.rotateZ(twist);
+    merged.scale(rx, ry, 1);
+    merged.translate(cx, cy, cz);
+    return merged;
+}
+/** 20-triangle sculpted icosahedron crown lobe. */
+function makeIcoLobe(cx, cy, cz, rx, ry, rz, rotZ = 0, rotX = 0) {
+    const geom = new THREE.IcosahedronGeometry(1, 0);
     if (rotX)
         geom.rotateX(rotX);
     if (rotZ)
@@ -71,110 +80,72 @@ function makeLobe(cx, cy, cz, rx, ry, rz, rotZ = 0, rotX = 0) {
     geom.translate(cx, cy, cz);
     return geom;
 }
-/** Build sculpted low-poly normalized geometry (base z=0, top z=1, crown radius=1) for each archetype. */
+/** Build ultra-lightweight sculpted geometry (base z=0, top z=1, radius=1; 42-50 tris/tree). */
 function buildArchetypeGeometry(archetype) {
     switch (archetype) {
         case 'elm': {
-            // Iconic vase/umbrella arching canopy with visible V-forked primary limbs.
-            const trunkParts = [
-                makeLimb(ROOT_DEPTH, 0.44, 0.08, 0.048, 6)
-            ];
-            for (let i = 0; i < 3; i++) {
-                const a = (i * Math.PI * 2) / 3 + 0.35;
-                trunkParts.push(makeLimb(0.37, 0.68, 0.036, 0.018, 5, Math.cos(a) * 0.28, Math.sin(a) * 0.28));
-            }
-            const foliageParts = [
-                makeLobe(0, 0, 0.80, 0.60, 0.58, 0.21, 0.2, 0.1),
-                makeLobe(0.08, -0.05, 0.90, 0.40, 0.38, 0.12, 1.1, 0.2)
-            ];
-            const ringCount = 5;
-            for (let i = 0; i < ringCount; i++) {
-                const a = (i * Math.PI * 2) / ringCount;
-                const r = 0.55 + (i % 2) * 0.06;
-                const z = 0.72 + (i % 2) * 0.05;
-                foliageParts.push(makeLobe(Math.cos(a) * r, Math.sin(a) * r, z, 0.48, 0.44, 0.20, a + 0.4, 0.18));
-            }
-            return { trunk: mergeGeometries(trunkParts), foliage: mergeGeometries(foliageParts) };
+            // Iconic wide arching umbrella dome over a tall tapered vase trunk (50 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.58, 0.085, 0.042)]);
+            const foliage = mergeGeometries([
+                makeIcoLobe(0.0, 0.0, 0.77, 1.02, 0.96, 0.24, 0.25, 0.08),
+                makeIcoLobe(0.14, -0.10, 0.85, 0.68, 0.64, 0.16, 1.2, -0.06)
+            ]);
+            return { trunk, foliage };
         }
         case 'spruce': {
-            // Classic tiered conical evergreen with scalloped alternating whorls.
-            const trunk = mergeGeometries([makeLimb(ROOT_DEPTH, 0.55, 0.095, 0.032, 6)]);
+            // Classic 3-tiered alternating conical evergreen reaching low toward ground (46 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.42, 0.095, 0.035)]);
             const foliage = mergeGeometries([
-                makeConeWhorl(0.12, 0.44, 1.00, 0.20, 7, 0.0),
-                makeConeWhorl(0.30, 0.60, 0.86, 0.16, 7, 0.45),
-                makeConeWhorl(0.47, 0.75, 0.68, 0.12, 7, 0.90),
-                makeConeWhorl(0.63, 0.88, 0.48, 0.07, 7, 1.35),
-                makeConeWhorl(0.77, 1.00, 0.28, 0.00, 6, 0.22)
+                makeConeWhorl(0.14, 0.52, 1.00, 0.0),
+                makeConeWhorl(0.38, 0.78, 0.76, 0.52),
+                makeConeWhorl(0.62, 1.00, 0.46, 0.26)
             ]);
             return { trunk, foliage };
         }
         case 'pine': {
-            // Exposed lower trunk + irregular upper-tufted pine bough clusters.
-            const trunk = mergeGeometries([
-                makeLimb(ROOT_DEPTH, 0.72, 0.088, 0.034, 6),
-                makeLimb(0.52, 0.66, 0.034, 0.016, 5, 0.26, 0.14),
-                makeLimb(0.58, 0.74, 0.030, 0.015, 5, -0.24, -0.18)
-            ]);
+            // Tall exposed lower trunk + 3 asymmetric flattened upper bough tufts (46 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.78, 0.088, 0.032)]);
             const foliage = mergeGeometries([
-                makeLobe(0.36, 0.18, 0.60, 0.56, 0.50, 0.16, 0.3, 0.12),
-                makeLobe(-0.34, -0.22, 0.68, 0.58, 0.52, 0.17, 1.4, -0.1),
-                makeLobe(-0.18, 0.34, 0.77, 0.54, 0.48, 0.16, 2.3, 0.15),
-                makeLobe(0.24, -0.26, 0.84, 0.50, 0.46, 0.15, 0.9, -0.12),
-                makeLobe(-0.04, 0.05, 0.92, 0.46, 0.44, 0.13, 1.9, 0.08)
+                makeBipyramid(0.32, 0.16, 0.64, 0.68, 0.60, 0.18, 0.11, 0.2),
+                makeBipyramid(-0.30, -0.18, 0.76, 0.66, 0.58, 0.17, 0.10, 1.3),
+                makeBipyramid(0.02, 0.06, 0.90, 0.56, 0.52, 0.12, 0.10, 2.2)
             ]);
             return { trunk, foliage };
         }
         case 'poplar': {
-            // Tall, slender columnar/upright canopy (Aspen & Paper Birch).
-            const trunk = mergeGeometries([makeLimb(ROOT_DEPTH, 0.64, 0.078, 0.028, 6)]);
+            // Tall slender columnar/upright canopy for Aspen & Paper Birch (50 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.58, 0.075, 0.028)]);
             const foliage = mergeGeometries([
-                makeLobe(0.06, -0.04, 0.42, 0.76, 0.72, 0.20, 0.2, 0.1),
-                makeLobe(-0.07, 0.06, 0.58, 0.86, 0.80, 0.22, 1.1, -0.08),
-                makeLobe(0.08, 0.05, 0.74, 0.74, 0.70, 0.20, 2.1, 0.12),
-                makeLobe(-0.04, -0.05, 0.88, 0.48, 0.46, 0.15, 0.7, -0.05),
-                makeLobe(-0.28, -0.18, 0.52, 0.42, 0.38, 0.16, 1.7, 0.15),
-                makeLobe(0.26, 0.18, 0.66, 0.40, 0.38, 0.15, 2.6, -0.12)
+                makeIcoLobe(0.05, -0.04, 0.54, 0.86, 0.80, 0.30, 0.3, 0.06),
+                makeIcoLobe(-0.06, 0.05, 0.78, 0.68, 0.64, 0.24, 1.4, -0.08)
             ]);
             return { trunk, foliage };
         }
         case 'ornamental': {
-            // Compact low-branching rounded/spreading crown (Crabapple, Lilac, Mayday).
-            const trunk = mergeGeometries([
-                makeLimb(ROOT_DEPTH, 0.34, 0.085, 0.046, 6),
-                makeLimb(0.24, 0.44, 0.04, 0.022, 5, 0.18, 0.12),
-                makeLimb(0.24, 0.44, 0.04, 0.022, 5, -0.17, -0.13)
+            // Compact low-branching rounded/spreading ornamental crown (42 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.38, 0.085, 0.044)]);
+            const foliage = mergeGeometries([
+                makeIcoLobe(-0.04, 0.03, 0.63, 0.92, 0.88, 0.37, 0.4, 0.08),
+                makeBipyramid(0.28, -0.20, 0.60, 0.60, 0.56, 0.24, 0.18, 1.1)
             ]);
-            const foliageParts = [
-                makeLobe(0, 0, 0.58, 0.68, 0.66, 0.33, 0.4, 0.1),
-                makeLobe(0.05, -0.04, 0.78, 0.52, 0.50, 0.22, 1.3, 0.12)
-            ];
-            for (let i = 0; i < 4; i++) {
-                const a = (i * Math.PI) / 2 + 0.3;
-                foliageParts.push(makeLobe(Math.cos(a) * 0.44, Math.sin(a) * 0.44, 0.54 + (i % 2) * 0.07, 0.52, 0.48, 0.26, a + 0.5, 0.15));
-            }
-            return { trunk, foliage: mergeGeometries(foliageParts) };
+            return { trunk, foliage };
         }
         case 'broadleaf':
         default: {
-            // Sculpted multi-lobe rounded/oval shade-tree crown (Ash, Maple, Oak, Linden).
-            const trunk = mergeGeometries([
-                makeLimb(ROOT_DEPTH, 0.46, 0.085, 0.046, 6),
-                makeLimb(0.36, 0.56, 0.042, 0.022, 5, 0.16, -0.12),
-                makeLimb(0.36, 0.56, 0.042, 0.022, 5, -0.15, 0.14)
+            // Classic asymmetric two-lobe sculpted shade crown for Ash/Maple/Oak/Linden (50 tris).
+            const trunk = mergeGeometries([makeTrunk(ROOT_DEPTH, 0.50, 0.088, 0.044)]);
+            const foliage = mergeGeometries([
+                makeIcoLobe(-0.08, 0.06, 0.66, 0.92, 0.86, 0.34, 0.2, 0.08),
+                makeIcoLobe(0.24, -0.18, 0.73, 0.66, 0.62, 0.26, 1.5, -0.10)
             ]);
-            const foliageParts = [
-                makeLobe(0, 0, 0.66, 0.66, 0.64, 0.31, 0.15, 0.1),
-                makeLobe(0.06, -0.06, 0.84, 0.48, 0.46, 0.18, 1.4, -0.08)
-            ];
-            for (let i = 0; i < 5; i++) {
-                const a = (i * Math.PI * 2) / 5 + 0.2;
-                const r = 0.44 + (i % 2) * 0.05;
-                foliageParts.push(makeLobe(Math.cos(a) * r, Math.sin(a) * r, 0.60 + (i % 3) * 0.06, 0.50, 0.46, 0.25, a + 0.6, 0.14));
-            }
-            return { trunk, foliage: mergeGeometries(foliageParts) };
+            return { trunk, foliage };
         }
     }
 }
+const geometryTriangles = (geom) => {
+    const pos = geom.getAttribute('position');
+    return pos ? Math.floor(pos.count / 3) : 0;
+};
 /** Build the instanced 3D tree group for a list of decoded trees. */
 export function createCampusTreesLayer(trees, toModel, customAssets) {
     const group = new THREE.Group();
@@ -190,13 +161,14 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
     const euler = new THREE.Euler();
     const foliageColor = new THREE.Color();
     const barkColor = new THREE.Color();
+    let totalTriangles = 0;
     for (const archetype of TREE_ARCHETYPES) {
         const list = byArchetype.get(archetype);
         if (!list.length)
             continue;
         const geom = customAssets?.[archetype] ?? buildArchetypeGeometry(archetype);
-        const trunkMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
-        const foliageMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
+        const trunkMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
+        const foliageMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
         const trunkMesh = new THREE.InstancedMesh(geom.trunk, trunkMaterial, list.length);
         const foliageMesh = new THREE.InstancedMesh(geom.foliage, foliageMaterial, list.length);
         trunkMesh.frustumCulled = false;
@@ -205,6 +177,7 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
         foliageMesh.matrixAutoUpdate = false;
         trunkMesh.updateMatrix();
         foliageMesh.updateMatrix();
+        totalTriangles += list.length * (geometryTriangles(geom.trunk) + geometryTriangles(geom.foliage));
         const baseBark = (archetype === 'spruce' || archetype === 'pine') ? BARK_CONIFER : BARK_STANDARD;
         const records = [];
         for (let i = 0; i < list.length; i++) {
@@ -222,7 +195,7 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
             foliageMesh.setColorAt(i, foliageColor);
             barkColor.copy(tree.paleBark ? BARK_PALE : baseBark).multiplyScalar(0.95 + (v.tintScale - 0.91) * 0.55);
             trunkMesh.setColorAt(i, barkColor);
-            records.push({ tree, x: coord.x, y: coord.y, z: 0, quaternion, scale });
+            records.push({ tree, x: coord.x, y: coord.y, z: 0, resolved: false, quaternion, scale });
         }
         trunkMesh.instanceMatrix.needsUpdate = true;
         foliageMesh.instanceMatrix.needsUpdate = true;
@@ -244,6 +217,7 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
     return {
         group,
         count: trees.length,
+        triangleCount: totalTriangles,
         setOpacity(opacity) {
             const transparent = opacity < 1;
             for (const bucket of buckets) {
@@ -256,18 +230,35 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
                 }
             }
         },
-        syncElevations(sampleElevation) {
+        syncElevations(sampleElevation, terrainActive, force = false) {
             let anyChanged = false;
+            let unresolved = 0;
             for (const bucket of buckets) {
                 let bucketChanged = false;
                 for (let i = 0; i < bucket.records.length; i++) {
                     const rec = bucket.records[i];
-                    const sampled = sampleElevation(rec.tree.lon, rec.tree.lat);
-                    const nextZ = (sampled !== null && Number.isFinite(sampled)) ? sampled : 0;
-                    if (Math.abs(nextZ - rec.z) <= ELEV_EPSILON)
-                        continue;
-                    rec.z = nextZ;
-                    position.set(rec.x, rec.y, nextZ);
+                    if (!terrainActive) {
+                        rec.resolved = false;
+                        if (Math.abs(rec.z) <= ELEV_EPSILON)
+                            continue;
+                        rec.z = 0;
+                    }
+                    else {
+                        if (!force && rec.resolved)
+                            continue;
+                        const sampled = sampleElevation(rec.tree.lon, rec.tree.lat);
+                        if (sampled !== null && Number.isFinite(sampled) && Math.abs(sampled) > 1e-3) {
+                            rec.resolved = true;
+                            if (Math.abs(sampled - rec.z) <= ELEV_EPSILON)
+                                continue;
+                            rec.z = sampled;
+                        }
+                        else {
+                            unresolved++;
+                            continue;
+                        }
+                    }
+                    position.set(rec.x, rec.y, rec.z);
                     matrix.compose(position, rec.quaternion, rec.scale);
                     bucket.trunkMesh.setMatrixAt(i, matrix);
                     bucket.foliageMesh.setMatrixAt(i, matrix);
@@ -279,7 +270,7 @@ export function createCampusTreesLayer(trees, toModel, customAssets) {
                     anyChanged = true;
                 }
             }
-            return anyChanged;
+            return { changed: anyChanged, unresolved };
         },
         dispose() {
             for (const bucket of buckets) {

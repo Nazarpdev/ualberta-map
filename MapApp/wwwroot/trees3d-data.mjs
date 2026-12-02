@@ -139,8 +139,14 @@ export function deterministicTreeVariation(lon, lat) {
     };
 }
 const finitePair = (value) => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
-const SOURCE_NAMES = ['edmonton', 'osm', 'woodland'];
-const normalizeSource = (value) => value === 'edmonton' || value === 'osm' || value === 'woodland' ? value : 'osm';
+const SOURCE_NAMES = ['edmonton', 'campus-canopy', 'osm', 'rim-woodland'];
+const normalizeSource = (value) => value === 'edmonton'
+    || value === 'campus-canopy'
+    || value === 'osm'
+    || value === 'rim-woodland'
+    || value === 'woodland'
+    ? value
+    : 'osm';
 /** Decode and validate `3d/campus-trees.json`. Malformed records are skipped
  *  (and reported) rather than failing the whole 3D view. */
 export function parseCampusTrees(data, warn = () => { }) {

@@ -14,6 +14,8 @@ const TERRAIN_TILES = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/
 // Keep DEM tile requests bounded to greater Edmonton while covering the full 3D horizon.
 const TERRAIN_BOUNDS = [-113.65, 53.45, -113.40, 53.60];
 const ELEV_EPSILON = 0.05;
+const ELEV_SYNC_THROTTLE_MS = 350;
+const ELEV_REFINE_THROTTLE_MS = 1200;
 const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
 const HOVER_EMISSIVE = 0x3a3a3a;
@@ -68,7 +70,11 @@ export function createMap3d(options) {
     let renderer = null;
     let haveMatrix = false;
     let terrainActive = false;
-    let elevationSyncFrame = 0;
+    let elevationSyncTimer = 0;
+    let pendingForceRefine = false;
+    let lastElevSyncAt = 0;
+    let lastRefinedZoom = -1;
+    let elevationsSettled = false;
     /** Compile every shader variant up front (while preloading, invisibly), so the
      *  first switch to 3D doesn't stall on it. */
     let needsWarmUp = true;
@@ -129,9 +135,9 @@ export function createMap3d(options) {
             renderer.render(scene, camera);
         },
         onRemove() {
-            if (elevationSyncFrame) {
-                cancelAnimationFrame(elevationSyncFrame);
-                elevationSyncFrame = 0;
+            if (elevationSyncTimer) {
+                clearTimeout(elevationSyncTimer);
+                elevationSyncTimer = 0;
             }
             treesLayer?.dispose();
             treesLayer = null;
@@ -170,8 +176,6 @@ export function createMap3d(options) {
         return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
     };
     function computeBuildingGroundZ(samplePoints) {
-        if (!loaded || !terrainActive || !map.getTerrain())
-            return 0;
         let minElev = Infinity;
         let maxElev = -Infinity;
         let validCount = 0;
@@ -188,42 +192,91 @@ export function createMap3d(options) {
             }
         }
         if (!validCount)
-            return 0;
+            return { z: 0, resolved: false };
         const slopeSpan = maxElev - minElev;
         // Small foundation skirt so downhill corners on river-valley slopes never float.
         const skirt = Math.min(1.5, 0.35 + slopeSpan * 0.35);
-        return minElev - skirt;
+        return { z: minElev - skirt, resolved: validCount === samplePoints.length };
     }
-    function syncElevations() {
-        if (elevationSyncFrame) {
-            cancelAnimationFrame(elevationSyncFrame);
-            elevationSyncFrame = 0;
+    function syncElevations(force = false) {
+        if (elevationSyncTimer) {
+            clearTimeout(elevationSyncTimer);
+            elevationSyncTimer = 0;
         }
+        pendingForceRefine = false;
+        lastElevSyncAt = performance.now();
         if (!origin)
             return;
+        const active = loaded && terrainActive && Boolean(map.getTerrain());
         let changed = false;
+        let unresolved = 0;
         for (const building of buildings) {
-            const nextZ = computeBuildingGroundZ(building.samplePoints);
-            if (Math.abs(nextZ - building.groundZ) <= ELEV_EPSILON)
+            if (!active) {
+                building.resolved = false;
+                if (Math.abs(building.groundZ) <= ELEV_EPSILON)
+                    continue;
+                building.groundZ = 0;
+                building.mesh.position.z = 0;
+                building.mesh.updateMatrix();
+                building.mesh.updateMatrixWorld(true);
+                changed = true;
                 continue;
-            building.groundZ = nextZ;
-            building.mesh.position.z = nextZ;
+            }
+            if (!force && building.resolved)
+                continue;
+            const sampled = computeBuildingGroundZ(building.samplePoints);
+            if (sampled.resolved)
+                building.resolved = true;
+            else
+                unresolved++;
+            if (sampled.z === 0 && !sampled.resolved)
+                continue;
+            if (Math.abs(sampled.z - building.groundZ) <= ELEV_EPSILON)
+                continue;
+            building.groundZ = sampled.z;
+            building.mesh.position.z = sampled.z;
             building.mesh.updateMatrix();
             building.mesh.updateMatrixWorld(true);
             changed = true;
         }
-        if (treesLayer && treesLayer.syncElevations(sampleGroundElevation))
-            changed = true;
+        if (treesLayer) {
+            const treeRes = treesLayer.syncElevations(sampleGroundElevation, active, force);
+            if (treeRes.changed)
+                changed = true;
+            unresolved += treeRes.unresolved;
+        }
+        elevationsSettled = active && unresolved === 0 && (buildings.length > 0 || Boolean(treesLayer));
+        if (active && elevationsSettled && (force || lastRefinedZoom < 0)) {
+            lastRefinedZoom = Math.floor(map.getZoom());
+        }
         if (changed)
             map.triggerRepaint();
     }
-    function scheduleElevationSync() {
-        if (elevationSyncFrame)
+    function scheduleElevationSync(force = false) {
+        if (!terrainActive) {
+            syncElevations(false);
             return;
-        elevationSyncFrame = requestAnimationFrame(syncElevations);
+        }
+        if (!force && elevationsSettled)
+            return;
+        if (force)
+            pendingForceRefine = true;
+        if (elevationSyncTimer)
+            return;
+        const minGap = pendingForceRefine ? ELEV_REFINE_THROTTLE_MS : ELEV_SYNC_THROTTLE_MS;
+        const wait = Math.max(0, minGap - (performance.now() - lastElevSyncAt));
+        elevationSyncTimer = window.setTimeout(() => {
+            elevationSyncTimer = 0;
+            const refine = pendingForceRefine;
+            pendingForceRefine = false;
+            syncElevations(refine);
+        }, wait);
     }
     function setTerrainEnabled(enabled) {
         terrainActive = enabled;
+        elevationsSettled = false;
+        if (!enabled)
+            lastRefinedZoom = -1;
         if (!loaded)
             return;
         const current = map.getTerrain();
@@ -234,7 +287,7 @@ export function createMap3d(options) {
         else if (current) {
             map.setTerrain(null);
         }
-        syncElevations();
+        syncElevations(false);
     }
     function buildingSamplePoints(item) {
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -271,7 +324,8 @@ export function createMap3d(options) {
         treesLayer = createCampusTreesLayer(data.trees, (lon, lat) => toModel(lon, lat));
         treesLayer.setOpacity(opacity);
         scene.add(treesLayer.group);
-        scheduleElevationSync();
+        elevationsSettled = false;
+        syncElevations(false);
         map.triggerRepaint();
     }
     function addBuildings(raw) {
@@ -296,7 +350,8 @@ export function createMap3d(options) {
                 indoor: Boolean(key) && indoorKeys.has(key),
                 key,
                 samplePoints: buildingSamplePoints(item),
-                groundZ: 0
+                groundZ: 0,
+                resolved: false
             });
         }
         if (pendingTrees) {
@@ -306,7 +361,8 @@ export function createMap3d(options) {
         }
         setOpacity(opacity);
         applyColours();
-        scheduleElevationSync();
+        elevationsSettled = false;
+        syncElevations(false);
         // Data that arrives after the tilt-in still fades in.
         if (shown && !fadeAnimation) {
             setOpacity(0);
@@ -549,14 +605,23 @@ export function createMap3d(options) {
             setTerrainEnabled(true);
     });
     map.on('sourcedata', event => {
-        if (event.sourceId === TERRAIN_SOURCE && terrainActive)
-            scheduleElevationSync();
+        if (event.sourceId !== TERRAIN_SOURCE || !terrainActive)
+            return;
+        if (!elevationsSettled) {
+            scheduleElevationSync(false);
+        }
+        else if (event.isSourceLoaded && Math.floor(map.getZoom()) > lastRefinedZoom) {
+            scheduleElevationSync(true);
+        }
     });
-    map.on('terrain', scheduleElevationSync);
-    map.on('idle', () => { if (terrainActive)
-        scheduleElevationSync(); });
-    map.on('moveend', () => { if (terrainActive)
-        scheduleElevationSync(); });
+    map.on('terrain', () => {
+        if (!terrainActive || !elevationsSettled)
+            scheduleElevationSync(false);
+    });
+    map.on('idle', () => {
+        if (terrainActive && !elevationsSettled)
+            scheduleElevationSync(false);
+    });
     fetch(options.dataUrl ?? DATA_URL)
         .then(response => {
         if (!response.ok)

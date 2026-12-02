@@ -162,33 +162,43 @@ function loadCampusBuildingPolygons() {
 }
 
 const treesUrl = new URL('../MapApp/wwwroot/3d/campus-trees.json', import.meta.url);
-test('generated campus-trees.json is compact, valid, and free of roof collisions', {
+const TRIS_PER_ARCHETYPE = { elm: 50, spruce: 46, pine: 46, broadleaf: 50, poplar: 50, ornamental: 42 };
+
+test('generated campus-trees.json is compact, lean, on-campus, and free of roof collisions', {
     skip: !existsSync(treesUrl) && 'campus-trees.json not built'
 }, () => {
     const sizeBytes = statSync(treesUrl).size;
-    assert.ok(sizeBytes < 400_000, `campus-trees.json is ${(sizeBytes / 1024).toFixed(1)} KB (expected < 400 KB)`);
+    assert.ok(sizeBytes < 100_000, `campus-trees.json is ${(sizeBytes / 1024).toFixed(1)} KB (expected < 100 KB)`);
 
     const raw = JSON.parse(readFileSync(treesUrl, 'utf8'));
     const warnings = [];
     const { origin, trees } = parseCampusTrees(raw, msg => warnings.push(msg));
     assert.deepEqual(warnings, []);
     assert.equal(trees.length, raw.trees.length);
-    assert.ok(trees.length >= 2500, `expected >= 2500 trees, got ${trees.length}`);
-    assert.ok(origin[0] >= -113.536 && origin[0] <= -113.514);
-    assert.ok(origin[1] >= 53.516 && origin[1] <= 53.532);
+    assert.ok(trees.length >= 450 && trees.length <= 850, `expected 450..850 trees, got ${trees.length}`);
+    assert.ok(origin[0] >= -113.5345 && origin[0] <= -113.5145);
+    assert.ok(origin[1] >= 53.5165 && origin[1] <= 53.5315);
 
     const archetypes = new Set();
     const sources = new Set();
     const buildings = loadCampusBuildingPolygons();
     let roofHits = 0;
+    let mainQuadCount = 0;
+    let totalTriangles = 0;
 
     for (const tree of trees) {
-        assert.ok(tree.lon >= -113.536 && tree.lon <= -113.514, `lon out of bbox: ${tree.lon}`);
-        assert.ok(tree.lat >= 53.516 && tree.lat <= 53.532, `lat out of bbox: ${tree.lat}`);
+        // Strictly inside tight campus + river-valley top-edge rim bounds (no Windsor Park/Garneau/valley-floor sprawl).
+        assert.ok(tree.lon >= -113.5345 && tree.lon <= -113.5145, `lon outside tight campus mask: ${tree.lon}`);
+        assert.ok(tree.lat >= 53.5165 && tree.lat <= 53.5315, `lat outside tight campus+rim mask: ${tree.lat}`);
         assert.ok(tree.height >= 3.5 && tree.height <= 24.0, `height out of range: ${tree.height}`);
         assert.ok(tree.radius >= 1.4 && tree.radius <= 9.5, `radius out of range: ${tree.radius}`);
         archetypes.add(tree.archetype);
         sources.add(tree.source);
+        totalTriangles += TRIS_PER_ARCHETYPE[tree.archetype];
+
+        if (tree.lat >= 53.5255 && tree.lat <= 53.5285 && tree.lon >= -113.527 && tree.lon <= -113.522) {
+            mainQuadCount++;
+        }
 
         for (const b of buildings) {
             if (tree.lon < b.minX || tree.lon > b.maxX || tree.lat < b.minY || tree.lat > b.maxY) continue;
@@ -200,7 +210,10 @@ test('generated campus-trees.json is compact, valid, and free of roof collisions
     }
 
     assert.equal(roofHits, 0, `${roofHits} trees fell inside campus building footprints`);
+    assert.ok(mainQuadCount >= 25, `expected >= 25 trees in Main Quad area, got ${mainQuadCount}`);
+    assert.ok(totalTriangles < 45_000, `total tree triangles ${totalTriangles} exceeds 45,000 budget`);
     for (const arch of TREE_ARCHETYPES) assert.ok(archetypes.has(arch), `missing archetype ${arch}`);
-    assert.ok(sources.has('edmonton'), 'missing City of Edmonton trees');
-    assert.ok(sources.has('woodland'), 'missing river-valley woodland trees');
+    assert.ok(sources.has('edmonton'), 'missing City of Edmonton campus-perimeter trees');
+    assert.ok(sources.has('campus-canopy'), 'missing aerial-detected on-campus trees');
+    assert.ok(sources.has('rim-woodland'), 'missing river-valley top-edge rim trees');
 });

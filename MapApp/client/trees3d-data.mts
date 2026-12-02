@@ -4,7 +4,7 @@
 
 export const TREE_ARCHETYPES = ['elm', 'spruce', 'pine', 'broadleaf', 'poplar', 'ornamental'] as const;
 export type TreeArchetype = (typeof TREE_ARCHETYPES)[number];
-export type TreeSource = 'edmonton' | 'osm' | 'woodland';
+export type TreeSource = 'edmonton' | 'campus-canopy' | 'osm' | 'rim-woodland' | 'woodland';
 
 /** Curated botanical foliage palette harmonized with the warm campus basemap. */
 export const TREE_PALETTE = [
@@ -224,9 +224,15 @@ export function deterministicTreeVariation(lon: number, lat: number): TreeVariat
 const finitePair = (value: unknown): value is [number, number] =>
     Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
 
-const SOURCE_NAMES: readonly TreeSource[] = ['edmonton', 'osm', 'woodland'];
+const SOURCE_NAMES: readonly TreeSource[] = ['edmonton', 'campus-canopy', 'osm', 'rim-woodland'];
 const normalizeSource = (value: unknown): TreeSource =>
-    value === 'edmonton' || value === 'osm' || value === 'woodland' ? value : 'osm';
+    value === 'edmonton'
+    || value === 'campus-canopy'
+    || value === 'osm'
+    || value === 'rim-woodland'
+    || value === 'woodland'
+        ? value
+        : 'osm';
 
 /** Decode and validate `3d/campus-trees.json`. Malformed records are skipped
  *  (and reported) rather than failing the whole 3D view. */
