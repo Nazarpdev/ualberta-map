@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { buildPedwaysGeometry, clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
 import { parseCampusTrees } from './trees3d-data.mjs';
 import { createCampusTreesLayer } from './trees3d.mjs';
+import { installStreetDetails } from './street-details.mjs';
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
 const TREES_URL = '/3d/campus-trees.json';
@@ -1321,6 +1322,8 @@ export function createMap3d(options) {
     });
     // --- style, route and markers --------------------------------------
     let routeData = routeGeoJSON([]);
+    let streetData = null;
+    let streetDetails = null;
     let loaded = false;
     function syncRouteLayerVisibility() {
         if (!loaded)
@@ -1373,6 +1376,7 @@ export function createMap3d(options) {
         catch (error) {
             console.warn('3D sky unavailable', error);
         }
+        streetDetails = installStreetDetails(map, { beforeId: firstSymbol, initialData: streetData });
         map.addSource('outlines3d', { type: 'geojson', data: outlineData });
         const building = ['==', ['get', 'kind'], 'building'];
         map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
@@ -1558,6 +1562,10 @@ export function createMap3d(options) {
             outlineData = outlines;
             if (loaded)
                 map.getSource('outlines3d')?.setData(outlineData);
+        },
+        setStreetData(data) {
+            streetData = data;
+            streetDetails?.setData(data);
         },
         setRoute(lines) {
             routeLines = lines;

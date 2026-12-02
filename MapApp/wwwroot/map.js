@@ -3,6 +3,7 @@ import { createCscMap } from './csc-map.mjs';
 import { createUcommMap } from './ucomm-map.mjs';
 import { requestCampusRoute } from './route-client.mjs';
 import { toPadding } from './map3d-data.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails, isPedwayFeature } from './street-details.mjs';
 const centerLimit = L.latLngBounds([53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
 [53.5310, -113.5150] // Northeast corner (Saskatchewan Dr / 112 St)
 ).pad(0.2); // campus + a bit extra; applies to the center so it never changes with zoom
@@ -30,6 +31,7 @@ const addFallbackTiles = () => L.tileLayer('https://server.arcgisonline.com/ArcG
     maxZoom: 22,
     attribution: '&copy; Esri &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
 }).addTo(map);
+let streetDetails2d = null;
 const maplibreGL = L.maplibreGL;
 if (maplibreGL) {
     try {
@@ -38,6 +40,9 @@ if (maplibreGL) {
             updateInterval: 0,
             padding: 0.15
         }).addTo(map);
+        if (glLayer._glMap) {
+            streetDetails2d = installStreetDetails(glLayer._glMap);
+        }
         // Keep the GL container pinned to the viewport during Leaflet flyTo zoom frames.
         map.on('zoom', () => {
             if (!glLayer._container || !glLayer._zooming)
@@ -66,6 +71,9 @@ let returnRow = null;
 let view3d = null;
 /** The building outlines and pedways, for the 3D view to cross-fade with its buildings. */
 let outlines3d = null;
+/** High-zoom campus street details shared between the 2D and 3D MapLibre maps. */
+let streetDetailsData = null;
+let lrtDetailsData = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -178,12 +186,8 @@ const entranceIcon = L.divIcon({
 const isEntrance = (feature) => feature.geometry?.type === 'Point'
     && Boolean(feature.properties?.entrance) && feature.properties.entrance !== 'no';
 const isBuildingOutline = (feature) => (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon') && Boolean(feature.properties?.building);
-/** Bridges, tunnels and indoor corridors that join buildings. */
-const isPedway = (feature) => {
-    const tags = feature.properties ?? {};
-    return feature.geometry?.type === 'LineString' && (['yes', 'corridor'].includes(tags.indoor)
-        || ['yes', 'pedestrian'].includes(tags.bridge) || tags.man_made === 'bridge' || ['yes', 'covered'].includes(tags.tunnel));
-};
+/** Elevated pedestrian bridges and indoor corridors that join buildings (excludes outdoor underpasses & vehicle tunnels). */
+const isPedway = (feature) => isPedwayFeature(feature);
 /** Entrances only help once the map is close enough to tell them apart. */
 function syncEntrances() {
     const wanted = el('showEntrances').checked && map.getZoom() >= 17.5;
@@ -203,6 +207,22 @@ function resolveName(name) {
     const location = locations[name];
     return location ? { lat: location[0], lon: location[1], name } : null;
 }
+fetch('/campus-lrt.geojson')
+    .then(res => (res.ok ? res.json() : null))
+    .then(raw => {
+    if (!raw)
+        return;
+    lrtDetailsData = buildLrtDetails(raw);
+    if (streetDetailsData) {
+        streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+        streetDetails2d?.setData(streetDetailsData);
+        view3d?.setStreetData(streetDetailsData);
+    }
+    else {
+        streetDetails2d?.setLrtData(lrtDetailsData);
+    }
+})
+    .catch((error) => console.warn('LRT track details skipped:', error));
 fetch('/map.geojson')
     .then(res => {
     if (!res.ok)
@@ -223,6 +243,11 @@ fetch('/map.geojson')
 })
     .then((data) => {
     indoorBuildings.forEach(building => building.setFootprints(data.features));
+    streetDetailsData = buildStreetDetails(data);
+    if (lrtDetailsData)
+        streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+    streetDetails2d?.setData(streetDetailsData);
+    view3d?.setStreetData(streetDetailsData);
     const mapped = new Set(indoorBuildings.map(building => building.buildingName));
     outlines3d = { type: 'FeatureCollection', features: data.features.flatMap(feature => {
             const kind = isBuildingOutline(feature) ? 'building' : isPedway(feature) ? 'pedway' : null;
@@ -728,6 +753,8 @@ async function load3d() {
     });
     if (outlines3d)
         view.setOutlines(outlines3d);
+    if (streetDetailsData)
+        view.setStreetData(streetDetailsData);
     return view;
 }
 /** Leaflet only shows zooms on its 0.25 snap grid within its zoom limits. */
