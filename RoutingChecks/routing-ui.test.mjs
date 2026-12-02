@@ -37,7 +37,7 @@ for (const withSub of [true, false]) {
                 getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
                 createElement: element
             };
-            globalThis.window = { matchMedia: () => ({ matches: false }) };
+            globalThis.window = { matchMedia: () => ({ matches: false }), addEventListener() {} };
             globalThis.requestAnimationFrame = () => 1;
             globalThis.cancelAnimationFrame = () => {};
             globalThis.L = {

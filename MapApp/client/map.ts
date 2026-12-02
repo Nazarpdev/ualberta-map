@@ -622,7 +622,7 @@ async function calculateRoute(): Promise<void> {
         if (!routeResult.segments.some(segment => segment.coords.length)) throw new Error('No mapped route found.');
         buildSteps(routeResult);
         setStatus('');
-        if (view3d?.visible) frame3d(routeResult);
+        if (in3d()) frame3d(routeResult);
         else frameRoute(routeResult, startBuilding, endBuilding);
         renderRoute();
     } catch (error) {
@@ -658,7 +658,7 @@ function selectPoint(point: SelectedPoint): void {
         el<HTMLInputElement>('endLoc').value = '';
         clearSteps();
         renderRoute();
-        if (view3d?.visible) view3d.flyToPoint(point);
+        if (in3d()) view3d?.flyToPoint(point);
     } else {
         endPoint = point;
         el<HTMLInputElement>('endLoc').value = point.name ?? '';
@@ -723,52 +723,87 @@ async function load3d(): Promise<Map3d> {
 /** Leaflet only shows zooms on its 0.25 snap grid within its zoom limits. */
 const snapZoom = (zoom: number): number => Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), Math.round(zoom * 4) / 4));
 
-/** Switch between the Leaflet map and the 3D view, carrying the view across.
- *  Switches run one after another, so a click mid-animation waits its turn. */
-let switching: Promise<void> = Promise.resolve();
-function set3d(on: boolean): Promise<void> {
-    switching = switching.then(() => apply3d(on)).catch(error => console.error(error));
-    return switching;
-}
+/** The 3D view, loaded once (in the background after page load, see below). */
+let loading3d: Promise<Map3d> | null = null;
+const ensure3d = (): Promise<Map3d> => loading3d ??= load3d().then(view => (view3d = view));
 
-async function apply3d(on: boolean): Promise<void> {
-    if (on === Boolean(view3d?.visible)) return;
-    toggle3d.disabled = true;
+/** '3d' covers the tilt-in too: clicking during it simply leaves again. */
+let mode: '2d' | '3d' | 'leaving' = '2d';
+/** The current switch to 2D, so floor-plan actions can wait for it. */
+let leaving: Promise<void> | null = null;
+const in3d = (): boolean => mode === '3d';
+
+async function enter3d(): Promise<void> {
+    mode = '3d';
+    updateToggle(true);
     try {
-        if (!on) {
-            // Flatten the 3D camera to exactly what Leaflet will show, swap Leaflet in
-            // underneath, then fade the 3D layer out over it.
-            const view = await view3d!.flatten(snapZoom);
-            map.setView([view.lat, view.lng], view.zoom, { animate: false });
-            document.body.classList.remove('is-3d');
-            updateToggle(false);
-            await view3d!.hide(true);
-            return;
-        }
-        try {
-            view3d ??= await load3d();
-            document.body.classList.add('is-3d');
-            sync3d();
-            const center = map.getCenter();
-            view3d.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
-            updateToggle(true);
-        } catch (error) {
-            console.error(error);
-            el('map3d').hidden = true;
-            document.body.classList.remove('is-3d');
-            setStatus('The 3D view could not be started in this browser.', true);
-        }
+        // Usually already preloaded; only a very early click waits here.
+        if (!view3d) toggle3d.disabled = true;
+        const view = await ensure3d();
+        if (mode !== '3d') return;
+        document.body.classList.add('is-3d');
+        sync3d();
+        const center = map.getCenter();
+        view.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
+    } catch (error) {
+        console.error(error);
+        mode = '2d';
+        updateToggle(false);
+        document.body.classList.remove('is-3d');
+        setStatus('The 3D view could not be started in this browser.', true);
     } finally {
         toggle3d.disabled = false;
     }
 }
 
+/** Flatten the 3D camera to exactly what Leaflet will show, swap Leaflet in
+ *  underneath, then fade the 3D layer out over it. Clicking 3D meanwhile reverses it. */
+function leave3d(): Promise<void> {
+    mode = 'leaving';
+    updateToggle(false);
+    const run = (async () => {
+        const view = await view3d!.flatten(snapZoom);
+        if (!view || mode !== 'leaving') return;
+        map.setView([view.lat, view.lng], view.zoom, { animate: false });
+        document.body.classList.remove('is-3d');
+        if (await view3d!.hide(true) && mode === 'leaving') mode = '2d';
+    })();
+    leaving = run.finally(() => { if (leaving === tracked) leaving = null; });
+    const tracked = leaving;
+    return tracked;
+}
+
+/** Back into 3D from part-way through leaving it. */
+function reenter3d(): void {
+    mode = '3d';
+    updateToggle(true);
+    document.body.classList.add('is-3d');
+    view3d!.restore();
+}
+
+function toggle3dView(): void {
+    if (mode === '2d') void enter3d();
+    else if (mode === '3d') void leave3d();
+    else reenter3d();
+}
+
 /** Floor plans only exist in 2D: leave 3D (after its animation) before showing one. */
 async function in2d(action: () => void): Promise<void> {
-    if (view3d?.visible) await set3d(false);
-    action();
+    if (mode === '3d') void leave3d();
+    if (leaving) await leaving;
+    if (mode === '2d') action();
 }
-toggle3d.onclick = () => void set3d(!view3d?.visible);
+toggle3d.onclick = toggle3dView;
+
+// Load the 3D view (three.js, the buildings, the map and its shaders) in the
+// background once the page has settled, so the first switch is instant.
+const preload3d = () => { ensure3d().catch(error => console.error(error)); };
+const whenIdle = (task: () => void): void => {
+    const idle = (window as Partial<Window>).requestIdleCallback; // not in every browser
+    if (idle) idle.call(window, task, { timeout: 3000 }); else setTimeout(task, 1500);
+};
+if (document.readyState === 'complete') whenIdle(preload3d);
+else window.addEventListener('load', () => whenIdle(preload3d), { once: true });
 // Plans fade in and out with zoom; redraw the route only when that or a floor changed.
 map.on('zoomend moveend', () => {
     syncEntrances();

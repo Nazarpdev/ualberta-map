@@ -15,7 +15,10 @@ const LAYER_ID = 'campus-buildings-3d';
 export function createMap3d(options) {
     const { container, campusBounds } = options;
     const indoorKeys = new Set(options.indoorNames.map(normalizeName));
+    // Laid out but invisible until shown, so the map can load in the background.
     container.hidden = false;
+    container.classList.add('is-idle');
+    let shown = false;
     const map = new maplibregl.Map({
         container,
         style: options.styleUrl ?? STYLE_URL,
@@ -52,6 +55,24 @@ export function createMap3d(options) {
     let origin = null, metre = 1;
     let renderer = null;
     let haveMatrix = false;
+    /** Compile every shader variant up front (while preloading, invisibly), so the
+     *  first switch to 3D doesn't stall on it. */
+    let needsWarmUp = true;
+    function warmUp(target) {
+        needsWarmUp = false;
+        const sample = buildings[0].material;
+        target.resetState();
+        for (const transparent of [false, true]) {
+            sample.transparent = transparent;
+            sample.needsUpdate = true;
+            target.compile(scene, camera);
+        }
+        sample.transparent = opacity < 1;
+        sample.needsUpdate = true;
+        scene.overrideMaterial = depthOnly;
+        target.compile(scene, camera);
+        scene.overrideMaterial = null;
+    }
     const layer = {
         id: LAYER_ID,
         type: 'custom',
@@ -66,6 +87,8 @@ export function createMap3d(options) {
             }
         },
         render(_gl, args) {
+            if (renderer && needsWarmUp && buildings.length)
+                warmUp(renderer);
             if (!renderer || !origin || opacity <= 0.001)
                 return;
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix).multiply(modelMatrix);
@@ -111,7 +134,7 @@ export function createMap3d(options) {
         setOpacity(opacity);
         applyColours();
         // Data that arrives after the tilt-in still fades in.
-        if (!container.hidden && !fadeAnimation) {
+        if (shown && !fadeAnimation) {
             setOpacity(0);
             void animateOpacity(1, ENTER_MS);
         }
@@ -133,13 +156,28 @@ export function createMap3d(options) {
     // --- 2D outlines, shown as the buildings fade -----------------------
     // Same look as the Leaflet layers in map.ts, so the hand-over is seamless.
     let outlineData = { type: 'FeatureCollection', features: [] };
+    /** Basemap fills with a fake-3D offset (`building-top`): the 2D map draws it,
+     *  the 3D view (real buildings) doesn't, so it fades with the 2D outlines. */
+    const translated = [];
+    /** Scale every [x, y] offset in a fill-translate value or expression by `k`. */
+    const scaleOffsets = (value, k) => {
+        if (!Array.isArray(value))
+            return value;
+        if (value.length === 2 && value.every(n => typeof n === 'number'))
+            return value.map(n => n * k);
+        if (value[0] === 'literal')
+            return ['literal', scaleOffsets(value[1], k)];
+        return value.map(item => scaleOffsets(item, k));
+    };
     function applyOutlineOpacity() {
         if (!loaded)
             return;
-        const shown = 1 - opacity;
-        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', shown, ['case', ['get', 'mapped'], 0.22, 0.35]]);
-        map.setPaintProperty('outlines3d-line', 'line-opacity', shown);
-        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * shown);
+        const flat = 1 - opacity;
+        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
+        map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
+        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
+        for (const { id, value } of translated)
+            map.setPaintProperty(id, 'fill-translate', scaleOffsets(value, flat));
     }
     let fadeAnimation = null;
     /** Animate `opacity` to `to`; resolves when done or when another animation replaces it. */
@@ -268,15 +306,16 @@ export function createMap3d(options) {
             if (item.type === 'fill-extrusion')
                 map.setLayoutProperty(item.id, 'visibility', 'none');
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint)
-                map.setPaintProperty(item.id, 'fill-translate', [0, 0]);
+                translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
         map.addSource('outlines3d', { type: 'geojson', data: outlineData });
         const building = ['==', ['get', 'kind'], 'building'];
         map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
             paint: { 'fill-color': '#edf2ef' } }, firstSymbol);
-        map.addLayer({ id: 'outlines3d-line', type: 'line', source: 'outlines3d', filter: building,
+        const round = { 'line-join': 'round', 'line-cap': 'round' };
+        map.addLayer({ id: 'outlines3d-line', type: 'line', source: 'outlines3d', filter: building, layout: round,
             paint: { 'line-color': ['case', ['get', 'mapped'], '#2c7a56', '#b2c2ba'], 'line-width': ['case', ['get', 'mapped'], 1.6, 1.1] } }, firstSymbol);
-        map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'],
+        map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'], layout: round,
             paint: { 'line-color': '#2d7a5b', 'line-width': 2.5, 'line-dasharray': [1.6, 2] } }, firstSymbol);
         applyOutlineOpacity();
         map.addSource('route3d', { type: 'geojson', data: routeData });
@@ -308,11 +347,29 @@ export function createMap3d(options) {
         start: markerOf(options.markerHtml.start, 'center', [0, 0]),
         end: markerOf(options.markerHtml.end, 'bottom', [0, 2])
     };
+    /** The camera before leaving 3D, for `restore()`. */
+    let returnTo = null;
+    /** Ends the flatten or fade in progress: true when cut short by `restore()`. */
+    let settleLeave = null;
+    /** Visible and interactive again (fading back in if a fade-out was under way). */
+    function resetContainer() {
+        container.classList.remove('is-idle');
+        container.style.pointerEvents = '';
+        if (container.style.opacity === '0') {
+            container.style.transition = `opacity ${FADE_MS}ms ease`;
+            container.style.opacity = '1';
+            setTimeout(() => { if (container.style.opacity === '1')
+                container.style.transition = container.style.opacity = ''; }, FADE_MS);
+        }
+        map.resize();
+    }
     return {
-        get visible() { return !container.hidden; },
+        get visible() { return shown; },
         show(view) {
-            container.hidden = false;
-            map.resize();
+            settleLeave?.(true);
+            returnTo = null;
+            shown = true;
+            resetContainer();
             const { center, zoom } = leafletToMaplibre(view);
             map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
             setOpacity(0);
@@ -320,43 +377,83 @@ export function createMap3d(options) {
             void animateOpacity(1, ENTER_MS);
         },
         flatten(snapZoom = zoom => zoom) {
+            settleLeave?.(true);
             map.stop();
             hover(null);
             container.style.pointerEvents = 'none';
+            returnTo = { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
             const current = () => {
                 const view = maplibreToLeaflet({ center: clampCenter(map.getCenter().toArray(), campusBounds), zoom: map.getZoom() });
                 return { ...view, zoom: snapZoom(view.zoom) };
             };
             const target = current();
             const { center, zoom } = leafletToMaplibre(target);
-            const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
             if (!motion()) {
                 map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
                 setOpacity(0);
                 return Promise.resolve(target);
             }
-            // Already looking straight down: just fade the buildings out.
-            if (flat)
-                return animateOpacity(0, FADE_OUT_MS).then(() => target);
-            void animateOpacity(0, FLATTEN_MS);
+            const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
+            // Part-way into 3D (an interrupted tilt-in), the way back is shorter.
+            const duration = Math.max(250, (flat ? FADE_OUT_MS : FLATTEN_MS) * opacity);
             return new Promise(resolve => {
-                const done = () => { clearTimeout(timer); map.off('moveend', done); resolve(current()); };
-                const timer = setTimeout(done, FLATTEN_MS * 2 + 500); // only if moveend never comes
-                map.once('moveend', done);
-                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration: FLATTEN_MS, easing: ease });
+                const settle = (cancelled) => {
+                    if (settleLeave !== settle)
+                        return;
+                    settleLeave = null;
+                    clearTimeout(timer);
+                    map.off('moveend', onEnd);
+                    resolve(cancelled ? null : current());
+                };
+                const onEnd = () => settle(false);
+                const timer = setTimeout(onEnd, duration * 2 + 500); // only if moveend never comes
+                settleLeave = settle;
+                if (flat) {
+                    void animateOpacity(0, duration).then(onEnd);
+                    return;
+                }
+                void animateOpacity(0, duration);
+                map.once('moveend', onEnd);
+                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration, easing: ease });
             });
         },
         async hide(fade = false) {
+            settleLeave?.(true);
             map.stop();
             hover(null);
             container.style.pointerEvents = 'none'; // the 2D map underneath takes input right away
             if (fade && motion()) {
                 container.style.transition = `opacity ${FADE_MS}ms ease`;
                 container.style.opacity = '0';
-                await new Promise(resolve => setTimeout(resolve, FADE_MS));
+                const finished = await new Promise(resolve => {
+                    const settle = (cancelled) => {
+                        if (settleLeave !== settle)
+                            return;
+                        settleLeave = null;
+                        clearTimeout(timer);
+                        resolve(!cancelled);
+                    };
+                    const timer = setTimeout(() => settle(false), FADE_MS);
+                    settleLeave = settle;
+                });
+                if (!finished)
+                    return false;
             }
-            container.hidden = true;
+            shown = false;
+            container.classList.add('is-idle');
             container.style.transition = container.style.opacity = container.style.pointerEvents = '';
+            return true;
+        },
+        restore() {
+            settleLeave?.(true);
+            map.stop();
+            shown = true;
+            resetContainer();
+            // Reverse in about the time already spent leaving.
+            const duration = Math.max(250, ENTER_MS * (1 - opacity));
+            map.easeTo({ ...(returnTo ?? { pitch: PITCH }), duration, easing: ease, animate: motion() });
+            returnTo = null;
+            void animateOpacity(1, duration);
         },
         setOutlines(outlines) {
             outlineData = outlines;
