@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map as MaplibreMap, MapMouseEvent } from 'maplibre-gl';
 import {
-    clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
+    buildPedwaysGeometry, clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
 } from './map3d-data.mjs';
 import type { Bounds, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
 
@@ -55,6 +55,12 @@ const DATA_URL = '/3d/campus-buildings.json';
 const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' } as const;
 const ROOF_COLORS = { base: '#cfc7bc', indoor: '#a9ccb4', start: '#2c7754', end: '#b5362c' } as const;
+const PEDWAY_SHELL_COLOR = '#e4dfd6';
+const PEDWAY_ROOF_COLOR = '#cfc8be';
+const PEDWAY_GLASS_COLOR = '#4d9876';
+const PEDWAY_GLASS_OPACITY = 0.52;
+const PEDWAY_RIB_COLOR = 0x354d42;
+const PEDWAY_RIB_OPACITY = 0.42;
 const HOVER_EMISSIVE = 0x303030;
 const EDGE_OPACITY = 0.25;
 const SHADOW_OPACITY = 0.22;
@@ -139,6 +145,69 @@ reflectedLight.directDiffuse *= mix(0.84, 1.0, vAo);`);
     return material;
 }
 
+function createPedwayShellMaterial(uCameraPos: { value: THREE.Vector3 }): THREE.MeshStandardMaterial {
+    const uPedwayRoofColor = { value: new THREE.Color(PEDWAY_ROOF_COLOR) };
+    const material = new THREE.MeshStandardMaterial({
+        color: PEDWAY_SHELL_COLOR,
+        roughness: 0.84,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+    });
+    material.customProgramCacheKey = () => 'campus-pedway-shell-v1';
+    material.onBeforeCompile = shader => {
+        shader.uniforms.uCameraPos = uCameraPos;
+        shader.uniforms.uPedwayRoofColor = uPedwayRoofColor;
+
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', `#include <common>
+uniform vec3 uCameraPos;
+varying vec3 vModelNormal;`)
+            .replace('#include <begin_vertex>', `#include <begin_vertex>
+float pedwayNormLen = length(objectNormal);
+vModelNormal = pedwayNormLen > 1e-6 ? objectNormal / pedwayNormLen : vec3(0.0, 0.0, 1.0);`)
+            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+
+        shader.fragmentShader = shader.fragmentShader
+            .replace('#include <common>', `#include <common>
+uniform vec3 uPedwayRoofColor;
+varying vec3 vModelNormal;`)
+            .replace('#include <color_fragment>', `#include <color_fragment>
+float pedwayFragNormLen = length(vModelNormal);
+vec3 pedwayNorm = pedwayFragNormLen > 1e-6 ? vModelNormal / pedwayFragNormLen : vec3(0.0, 0.0, 1.0);
+float pedwayIsRoof = smoothstep(0.55, 0.72, pedwayNorm.z);
+diffuseColor.rgb = mix(diffuseColor.rgb, uPedwayRoofColor, pedwayIsRoof);
+if (pedwayNorm.z < -0.55) diffuseColor.rgb *= 0.86;`);
+    };
+    return material;
+}
+
+function createPedwayGlassMaterial(uCameraPos: { value: THREE.Vector3 }): THREE.MeshStandardMaterial {
+    const material = new THREE.MeshStandardMaterial({
+        color: PEDWAY_GLASS_COLOR,
+        roughness: 0.20,
+        metalness: 0.12,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+    });
+    material.customProgramCacheKey = () => 'campus-pedway-glass-v1';
+    material.onBeforeCompile = shader => {
+        shader.uniforms.uCameraPos = uCameraPos;
+        shader.vertexShader = shader.vertexShader
+            .replace('#include <common>', `#include <common>
+uniform vec3 uCameraPos;`)
+            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+    };
+    return material;
+}
+
 export function createMap3d(options: Map3dOptions): Map3d {
     const { container, campusBounds } = options;
     const indoorKeys = new Set(options.indoorNames.map(normalizeName));
@@ -205,6 +274,19 @@ export function createMap3d(options: Map3dOptions): Map3d {
     let shadowCatcher: THREE.Mesh | null = null;
     let shadowDirty = false;
 
+    const pedwayShellMaterial = createPedwayShellMaterial(uCameraPos);
+    const pedwayGlassMaterial = createPedwayGlassMaterial(uCameraPos);
+    const pedwayRibMaterial = new THREE.LineBasicMaterial({
+        color: PEDWAY_RIB_COLOR,
+        transparent: true,
+        opacity: 0,
+        depthTest: true,
+        depthWrite: false
+    });
+    let pedwayShellMesh: THREE.Mesh | null = null;
+    let pedwayGlassMesh: THREE.Mesh | null = null;
+    let pedwayRibLines: THREE.LineSegments | null = null;
+
     const buildings: BuildingMesh[] = [];
     const modelMatrix = new THREE.Matrix4();
     /** Building opacity: 0 invisible, 1 solid. */
@@ -230,28 +312,45 @@ export function createMap3d(options: Map3dOptions): Map3d {
         const sample = buildings[0].material;
         const prevEdgeVisible = edgeGroup.visible;
         const prevShadowVisible = shadowCatcher?.visible ?? false;
+        const prevPedwayShellVisible = pedwayShellMesh?.visible ?? false;
+        const prevPedwayGlassVisible = pedwayGlassMesh?.visible ?? false;
+        const prevPedwayRibVisible = pedwayRibLines?.visible ?? false;
         edgeGroup.visible = true;
         if (shadowCatcher) shadowCatcher.visible = true;
+        if (pedwayShellMesh) pedwayShellMesh.visible = true;
+        if (pedwayGlassMesh) pedwayGlassMesh.visible = true;
+        if (pedwayRibLines) pedwayRibLines.visible = true;
         target.resetState();
         for (const transparent of [false, true]) {
             sample.transparent = transparent;
             sample.needsUpdate = true;
+            pedwayShellMaterial.transparent = transparent;
+            pedwayShellMaterial.needsUpdate = true;
             target.compile(scene, camera);
         }
         sample.transparent = opacity < 1;
         sample.needsUpdate = true;
+        pedwayShellMaterial.transparent = opacity < 1;
+        pedwayShellMaterial.needsUpdate = true;
         edgeGroup.visible = false;
         if (shadowCatcher) shadowCatcher.visible = false;
+        if (pedwayGlassMesh) pedwayGlassMesh.visible = false;
+        if (pedwayRibLines) pedwayRibLines.visible = false;
         scene.overrideMaterial = depthOnly;
         target.compile(scene, camera);
         scene.overrideMaterial = null;
         edgeGroup.visible = prevEdgeVisible;
         if (shadowCatcher) shadowCatcher.visible = prevShadowVisible;
+        if (pedwayShellMesh) pedwayShellMesh.visible = prevPedwayShellVisible;
+        if (pedwayGlassMesh) pedwayGlassMesh.visible = prevPedwayGlassVisible;
+        if (pedwayRibLines) pedwayRibLines.visible = prevPedwayRibVisible;
     }
 
     function bakeShadows(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
         if (!renderer || !shadowDirty || !buildings.length) return;
         shadowDirty = false;
+        const prevPedwayShellVisible = pedwayShellMesh?.visible ?? false;
+        if (pedwayShellMesh) pedwayShellMesh.visible = true;
         const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
         const prevViewport = gl.getParameter(gl.VIEWPORT) as Int32Array;
         const prevScissorTest = gl.isEnabled(gl.SCISSOR_TEST);
@@ -261,6 +360,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
         sun.target.updateMatrixWorld();
         renderer.shadowMap.needsUpdate = true;
         renderer.shadowMap.render([sun], scene, camera);
+        if (pedwayShellMesh) pedwayShellMesh.visible = prevPedwayShellVisible;
         gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
         gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
@@ -302,11 +402,15 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (opacity < 1) {
                 edgeGroup.visible = false;
                 if (shadowCatcher) shadowCatcher.visible = false;
+                if (pedwayGlassMesh) pedwayGlassMesh.visible = false;
+                if (pedwayRibLines) pedwayRibLines.visible = false;
                 scene.overrideMaterial = depthOnly;
                 renderer.render(scene, camera);
                 scene.overrideMaterial = null;
                 edgeGroup.visible = true;
                 if (shadowCatcher) shadowCatcher.visible = true;
+                if (pedwayGlassMesh) pedwayGlassMesh.visible = true;
+                if (pedwayRibLines) pedwayRibLines.visible = true;
             }
             renderer.render(scene, camera);
         },
@@ -315,6 +419,12 @@ export function createMap3d(options: Map3dOptions): Map3d {
                 mesh.geometry.dispose();
                 material.dispose();
             }
+            pedwayShellMesh?.geometry.dispose();
+            pedwayShellMaterial.dispose();
+            pedwayGlassMesh?.geometry.dispose();
+            pedwayGlassMaterial.dispose();
+            pedwayRibLines?.geometry.dispose();
+            pedwayRibMaterial.dispose();
             for (const child of edgeGroup.children) (child as THREE.LineSegments).geometry.dispose();
             edgeMaterial.dispose();
             shadowCatcher?.geometry.dispose();
@@ -432,6 +542,49 @@ export function createMap3d(options: Map3dOptions): Map3d {
 
             buildings.push({ data: item, mesh, material, uniforms, indoor: Boolean(key) && indoorKeys.has(key), key });
         }
+        const pedwaysData = buildPedwaysGeometry(data.pedways);
+        if (pedwaysData.shellPositions.length) {
+            const shellGeometry = new THREE.BufferGeometry();
+            shellGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.shellPositions, 3));
+            shellGeometry.setAttribute('normal', new THREE.BufferAttribute(pedwaysData.shellNormals, 3));
+            shellGeometry.computeBoundingSphere();
+            shellGeometry.computeBoundingBox();
+            if (shellGeometry.boundingBox) campusBox.union(shellGeometry.boundingBox);
+
+            pedwayShellMesh = new THREE.Mesh(shellGeometry, pedwayShellMaterial);
+            pedwayShellMesh.matrixAutoUpdate = false;
+            pedwayShellMesh.castShadow = true;
+            pedwayShellMesh.receiveShadow = false;
+            pedwayShellMesh.renderOrder = 0;
+            scene.add(pedwayShellMesh);
+        }
+        if (pedwaysData.glassPositions.length) {
+            const glassGeometry = new THREE.BufferGeometry();
+            glassGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.glassPositions, 3));
+            glassGeometry.setAttribute('normal', new THREE.BufferAttribute(pedwaysData.glassNormals, 3));
+            glassGeometry.computeBoundingSphere();
+
+            pedwayGlassMesh = new THREE.Mesh(glassGeometry, pedwayGlassMaterial);
+            pedwayGlassMesh.matrixAutoUpdate = false;
+            pedwayGlassMesh.castShadow = false;
+            pedwayGlassMesh.receiveShadow = false;
+            pedwayGlassMesh.renderOrder = 2;
+            pedwayGlassMesh.visible = false;
+            scene.add(pedwayGlassMesh);
+        }
+        if (pedwaysData.ribPositions.length) {
+            const ribGeometry = new THREE.BufferGeometry();
+            ribGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.ribPositions, 3));
+            ribGeometry.computeBoundingSphere();
+
+            pedwayRibLines = new THREE.LineSegments(ribGeometry, pedwayRibMaterial);
+            pedwayRibLines.matrixAutoUpdate = false;
+            pedwayRibLines.castShadow = false;
+            pedwayRibLines.receiveShadow = false;
+            pedwayRibLines.renderOrder = 3;
+            pedwayRibLines.visible = false;
+            scene.add(pedwayRibLines);
+        }
         if (!campusBox.isEmpty()) fitSunShadows(campusBox);
         setOpacity(opacity);
         applyColours();
@@ -448,6 +601,13 @@ export function createMap3d(options: Map3dOptions): Map3d {
             material.opacity = opacity;
         }
         const visible = opacity > 0.001;
+        if (pedwayShellMaterial.transparent !== transparent) { pedwayShellMaterial.transparent = transparent; pedwayShellMaterial.needsUpdate = true; }
+        pedwayShellMaterial.opacity = opacity;
+        if (pedwayShellMesh) pedwayShellMesh.visible = visible;
+        pedwayGlassMaterial.opacity = PEDWAY_GLASS_OPACITY * opacity;
+        if (pedwayGlassMesh) pedwayGlassMesh.visible = visible;
+        pedwayRibMaterial.opacity = PEDWAY_RIB_OPACITY * opacity;
+        if (pedwayRibLines) pedwayRibLines.visible = visible;
         edgeMaterial.opacity = EDGE_OPACITY * opacity;
         edgeGroup.visible = visible;
         shadowMaterial.opacity = SHADOW_OPACITY * opacity;

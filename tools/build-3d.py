@@ -36,7 +36,8 @@ sit a few metres below parts of its walls.
 Output MapApp/wwwroot/3d/campus-buildings.json (compact JSON):
   {version: 2, source, origin: [lon, lat],
    buildings: [{id: outline @id, name, center: [lon, lat], height, levels,
-                category, positions, ao}]}
+                category, positions, ao}],
+   pedways: [{id, name, points: [[x, y], ...], width, zBottom, zTop}]}
 positions is a base64 little-endian Float32Array of a flat, non-indexed
 triangle list (x, y, z per vertex, 9 floats per triangle) in metres:
 x east and y north of origin, as Web-Mercator metre deltas scaled by
@@ -45,6 +46,10 @@ up from the building's ground (its lowest vertex). height is the max z.
 Outward CCW winding is normalized for all GDB meshes, unmatched campus
 outlines are extruded as fallback buildings, and ao is a base64 Uint8Array
 (1 byte per vertex, 3 * triangles bytes) of baked vertex ambient occlusion.
+Real elevated pedestrian skybridges (pedways) are extracted from merged OSM
+LineStrings into local metre polylines with endpoint wall anchoring; ground
+building=bridge polygons overlapping those pedways are kept during mesh
+splitting and then suppressed before extrusion and AO baking.
 """
 import argparse
 import base64
@@ -99,14 +104,174 @@ def ensure_gdal():
     os.execve(exe, [exe, '-P', '-s', str(Path(__file__).resolve()), *sys.argv[1:]], env)
 
 
-def campus_outlines():
-    """Building outlines after applying routing overrides, like map.ts."""
+def campus_features():
+    """Load map.geojson merged with routing-overrides.geojson (matching @id replaced)."""
     data = json.loads((WWW / 'map.geojson').read_text(encoding='utf-8'))
     corrections = json.loads((WWW / 'routing-overrides.geojson').read_text(encoding='utf-8'))
-    replaced = {f['properties'].get('@id') for f in corrections['features']} - {None}
-    features = [f for f in data['features'] if f['properties'].get('@id') not in replaced] + corrections['features']
-    return [f for f in features
-            if (f.get('geometry') or {}).get('type') in ('Polygon', 'MultiPolygon') and f['properties'].get('building')]
+    replaced = {(f.get('properties') or {}).get('@id') for f in corrections['features']} - {None}
+    return [f for f in data['features']
+            if (f.get('properties') or {}).get('@id') not in replaced] + corrections['features']
+
+
+def campus_outlines():
+    """Building outlines after applying routing overrides, like map.ts."""
+    return [f for f in campus_features()
+            if (f.get('geometry') or {}).get('type') in ('Polygon', 'MultiPolygon')
+            and (f.get('properties') or {}).get('building')]
+
+
+def _to_tm_geom(geom, to_tm):
+    """Transform a shapely geometry from WGS84 lon/lat to 2D 3TM coordinates."""
+    from shapely.ops import transform as shp_transform
+    return shp_transform(
+        lambda x, y, z=None: tuple(zip(*to_tm.TransformPoints(list(zip(x, y)))))[:2],
+        geom,
+    )
+
+
+def campus_pedway_features(building_shapes_tm=None, to_tm=None):
+    """Filter elevated pedestrian skybridge LineStrings from merged campus features."""
+    import shapely
+    from shapely.geometry import LineString
+
+    tree = shapely.STRtree(building_shapes_tm) if building_shapes_tm else None
+    pedways = []
+    for f in campus_features():
+        geom = f.get('geometry') or {}
+        if geom.get('type') != 'LineString' or len(geom.get('coordinates') or []) < 2:
+            continue
+        props = f.get('properties') or {}
+        bridge = str(props.get('bridge') or '').strip().lower()
+        man_made = str(props.get('man_made') or '').strip().lower()
+        if bridge not in ('yes', 'pedestrian') and man_made != 'bridge':
+            continue
+        tunnel = props.get('tunnel')
+        if tunnel and str(tunnel).strip().lower() != 'no':
+            continue
+        layer_val = parse_first_float(props.get('layer'))
+        if layer_val is not None and layer_val < 0:
+            continue
+        hw = str(props.get('highway') or '').strip().lower()
+        if hw not in ('footway', 'path', 'pedestrian', 'corridor', 'steps'):
+            continue
+        name_lc = str(props.get('name') or '').lower()
+        if 'pedway' not in name_lc and 'pathway' not in name_lc and (layer_val is None or layer_val < 1):
+            if tree is None or to_tm is None:
+                continue
+            line_tm = _to_tm_geom(LineString(geom['coordinates']), to_tm)
+            if not any(building_shapes_tm[idx].distance(line_tm) <= 15.0
+                       for idx in tree.query(line_tm.buffer(15.0))):
+                continue
+        pedways.append(f)
+    return pedways
+
+
+def _neighbor_coord(coords, idx, step):
+    """Return the first coordinate along step that is distinct from coords[idx]."""
+    n = len(coords)
+    pos = idx if idx >= 0 else n + idx
+    p0 = coords[pos]
+    j = pos + step
+    while 0 <= j < n:
+        if math.hypot(coords[j][0] - p0[0], coords[j][1] - p0[1]) > 1e-6:
+            return coords[j]
+        j += step
+    return None
+
+
+def extract_pedways(pedway_features, lines_tm, outlines, shapes, buildings, to_wgs, merc, o_merc, scale):
+    """Anchor, project, clean, and size elevated campus pedways in local metre coordinates."""
+    import numpy as np
+    import shapely
+    from shapely.geometry import Point
+
+    nb_indices = [i for i, f in enumerate(outlines) if (f['properties'].get('building') or '').lower() != 'bridge']
+    nb_shapes = [shapes[i] for i in nb_indices]
+    nb_ids = [outlines[i]['properties']['@id'] for i in nb_indices]
+    nb_tree = shapely.STRtree(nb_shapes) if nb_shapes else None
+    height_by_id = {b['id']: b['height'] for b in buildings}
+
+    pedways = []
+    for k, (feat, line_tm) in enumerate(zip(pedway_features, lines_tm)):
+        coords = [(float(c[0]), float(c[1])) for c in line_tm.coords]
+        if len(coords) < 2:
+            continue
+
+        # Smart endpoint anchoring into adjacent non-bridge buildings (skipping pedway junctions)
+        for end_idx, step in ((0, 1), (-1, -1)):
+            p0 = coords[end_idx]
+            pt = Point(p0)
+            if any(lines_tm[m].distance(pt) <= 1.0 for m in range(len(lines_tm)) if m != k):
+                continue
+            if nb_tree is None:
+                continue
+            poly = nb_shapes[int(nb_tree.nearest(pt))]
+            dist_to_bldg = poly.distance(pt)
+            if dist_to_bldg <= 2.0 and (not poly.covers(pt) or poly.boundary.distance(pt) < 0.5):
+                nbr = _neighbor_coord(coords, end_idx, step)
+                if nbr is None:
+                    continue
+                dx, dy = p0[0] - nbr[0], p0[1] - nbr[1]
+                seg_len = math.hypot(dx, dy)
+                ext_dist = min(2.0, dist_to_bldg + 0.75)
+                cand = (p0[0] + dx / seg_len * ext_dist, p0[1] + dy / seg_len * ext_dist)
+                if poly.contains(Point(cand)):
+                    coords[end_idx] = cand
+
+        lonlat = np.array(to_wgs.TransformPoints(coords))[:, :2]
+        xy = (merc(lonlat) - o_merc) * scale
+        rounded = [[round(float(x), 2), round(float(y), 2)] for x, y in xy]
+
+        cleaned = []
+        for pt_xy in rounded:
+            if not cleaned or math.hypot(pt_xy[0] - cleaned[-1][0], pt_xy[1] - cleaned[-1][1]) >= 0.25:
+                cleaned.append(pt_xy)
+        if len(rounded) >= 2 and len(cleaned) >= 2 and rounded[-1] != cleaned[-1]:
+            if math.hypot(rounded[-1][0] - cleaned[-2][0], rounded[-1][1] - cleaned[-2][1]) >= 0.25:
+                cleaned[-1] = rounded[-1]
+
+        length = sum(math.hypot(cleaned[j + 1][0] - cleaned[j][0], cleaned[j + 1][1] - cleaned[j][1])
+                     for j in range(len(cleaned) - 1))
+        if len(cleaned) < 2 or length < 1.0:
+            continue
+
+        props = feat['properties']
+        w = parse_first_float(props.get('width'), positive_only=True)
+        width = round(min(5.5, max(2.8, w)) if w is not None else 3.8, 2)
+
+        mh = parse_first_float(props.get('min_height'), positive_only=True)
+        if mh is not None:
+            z_bottom = mh
+        else:
+            lay = parse_first_float(props.get('layer'))
+            lvl = parse_first_float(props.get('level'))
+            z_bottom = 8.0 if ((lay is not None and lay >= 2) or (lvl is not None and lvl >= 2)) else 4.5
+
+        if nb_tree is not None:
+            adj_heights = []
+            for ep in (Point(coords[0]), Point(coords[-1])):
+                for bi in nb_tree.query(ep.buffer(2.0)):
+                    if nb_shapes[bi].distance(ep) <= 2.0 and nb_ids[bi] in height_by_id:
+                        adj_heights.append(height_by_id[nb_ids[bi]])
+            if adj_heights:
+                min_adj_h = min(adj_heights)
+                if min_adj_h >= 6.0:
+                    z_bottom = max(2.5, min(z_bottom, min_adj_h - 3.7))
+
+        z_top = round(z_bottom + 3.2, 2)
+        z_bottom = round(z_bottom, 2)
+        pedways.append({
+            'id': props['@id'],
+            'name': props.get('name') or None,
+            'points': cleaned,
+            'width': width,
+            'zBottom': z_bottom,
+            'zTop': z_top,
+            'length': length,
+        })
+
+    pedways.sort(key=lambda p: p['id'])
+    return pedways
 
 
 def wkb_triangles(wkb, offset, out):
@@ -504,8 +669,7 @@ def main():
     ensure_gdal()
     import numpy as np
     import shapely
-    from shapely.geometry import shape
-    from shapely.ops import transform as shp_transform
+    from shapely.geometry import LineString, shape
     from osgeo import ogr, osr
     ogr.UseExceptions()
     osr.UseExceptions()
@@ -530,15 +694,16 @@ def main():
 
     # --- Campus outlines in 3TM ---------------------------------------------------
     outlines = campus_outlines()
-    shapes = []
-    for f in outlines:
-        geom = shape(f['geometry'])
-        shapes.append(shp_transform(lambda x, y, z=None: tuple(zip(*to_tm.TransformPoints(list(zip(x, y)))))[:2], geom).buffer(0))
+    shapes = [_to_tm_geom(shape(f['geometry']), to_tm).buffer(0) for f in outlines]
     lon0, lat0, lon1, lat1 = shapely.union_all([shape(f['geometry']) for f in outlines]).bounds
     corners = to_tm.TransformPoints([(lon0 - MARGIN_DEG, lat0 - MARGIN_DEG), (lon0 - MARGIN_DEG, lat1 + MARGIN_DEG),
                                      (lon1 + MARGIN_DEG, lat0 - MARGIN_DEG), (lon1 + MARGIN_DEG, lat1 + MARGIN_DEG)])
     xs, ys = [c[0] for c in corners], [c[1] for c in corners]
     layer.SetSpatialFilterRect(min(xs), min(ys), max(xs), max(ys))
+
+    pedway_features = campus_pedway_features(shapes, to_tm)
+    pedway_lines_tm = [_to_tm_geom(LineString(f['geometry']['coordinates']), to_tm) for f in pedway_features]
+    pedway_union_tm = shapely.union_all(pedway_lines_tm) if pedway_lines_tm else shapely.GeometryCollection()
 
     # An outline lying inside another one is a building part or an OSM duplicate
     # (HUB Mall = HUB, Myer Horowitz Theatre inside SUB); its mesh belongs to
@@ -601,6 +766,18 @@ def main():
             groups.setdefault(i, []).append(piece)
             footprints.setdefault(i, []).append(footprint.intersection(shapes[i]) if len(pieces) > 1 else footprint)
 
+    # Suppress ground-touching building=bridge outlines that overlap extracted
+    # floating pedways (after split_mesh has separated shared GDB complexes).
+    suppressed_bridges = set()
+    if not pedway_union_tm.is_empty:
+        for i in targets:
+            if (outlines[i]['properties'].get('building') or '').lower() == 'bridge':
+                if shapes[i].distance(pedway_union_tm) <= 2.0:
+                    suppressed_bridges.add(i)
+    for i in suppressed_bridges:
+        groups.pop(i, None)
+        footprints.pop(i, None)
+
     # --- Convert to the local frame -------------------------------------------------
     def merc(lonlat):
         lam = np.radians(lonlat[:, 0])
@@ -620,7 +797,7 @@ def main():
                               fallback=False, props=props))
 
     matched = set(groups)
-    unmatched_indices = [i for i in targets if i not in matched]
+    unmatched_indices = [i for i in targets if i not in matched and i not in suppressed_bridges]
     skipped_unmatched = []
     for i in unmatched_indices:
         props = outlines[i]['properties']
@@ -678,17 +855,32 @@ def main():
     for b in buildings:
         b.pop('local')
 
+    pedways = extract_pedways(
+        pedway_features, pedway_lines_tm, outlines, shapes, buildings,
+        to_wgs, merc, o_merc, scale,
+    )
+
     OUT.parent.mkdir(parents=True, exist_ok=True)
     keys = ('id', 'name', 'center', 'height', 'levels', 'category', 'positions', 'ao')
-    data = dict(version=2, source=SOURCE, origin=origin, buildings=[{k: b[k] for k in keys} for b in buildings])
+    pedway_keys = ('id', 'name', 'points', 'width', 'zBottom', 'zTop')
+    data = dict(
+        version=2,
+        source=SOURCE,
+        origin=origin,
+        buildings=[{k: b[k] for k in keys} for b in buildings],
+        pedways=[{k: p[k] for k in pedway_keys} for p in pedways],
+    )
     OUT.write_text(json.dumps(data, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
 
     # --- Report ----------------------------------------------------------------------
     gdb_count = sum(1 for b in buildings if not b['fallback'])
     fb_count = sum(1 for b in buildings if b['fallback'])
+    total_pedway_len = sum(p['length'] for p in pedways)
     elapsed = time.perf_counter() - t_start
     print(f'Read {total} meshes in the campus box; kept {total - len(dropped)} in {gdb_count} GDB buildings, '
           f'extruded {fb_count} fallback buildings ({len(buildings)} total), dropped {len(dropped)} meshes.')
+    print(f'Suppressed {len(suppressed_bridges)} building=bridge polygon(s) in favor of floating 3D pedways.')
+    print(f'Extracted {len(pedways)} elevated pedways (total length {total_pedway_len:.1f} m).')
     print(f'Wrote {triangles} triangles, {OUT.stat().st_size / 1e6:.2f} MB to {OUT.relative_to(ROOT)} in {elapsed:.2f}s.')
     if roof_flips:
         print(f'Roof safeguard flipped winding on {roof_flips} GDB building(s).')
@@ -714,6 +906,10 @@ def main():
             tag = ' [fallback]' if b['fallback'] else ''
             print(f"  {b['height']:6.2f} m  {b['levels']:2d}F  {b['category']:<11} {b['meshes']:3d} meshes "
                   f"{b['triangles']:5d} tris  ao={b['ao_mean']:5.1f}  {b['id']:<18} {b['name']}{tag}")
+        print(f'Pedways ({len(pedways)}, total {total_pedway_len:.1f} m):')
+        for p in pedways:
+            print(f"  {p['length']:6.1f} m  w={p['width']:4.2f} m  z={p['zBottom']:4.2f}..{p['zTop']:5.2f} m  "
+                  f"{p['id']:<18} {p['name']}")
         print('Meshes split between outlines (PRESEG_FID, outlines):', split)
 
 

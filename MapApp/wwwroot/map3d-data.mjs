@@ -81,7 +81,229 @@ export function parseCampusBuildings(data, warn = () => { }) {
             warn(`Skipping 3D building ${raw?.id}: ${error.message}`);
         }
     }
-    return { origin: data.origin, buildings };
+    const pedways = [];
+    if (data.pedways !== undefined) {
+        if (!Array.isArray(data.pedways)) {
+            warn('Skipping 3D pedways: pedways must be an array');
+        }
+        else {
+            for (const raw of data.pedways) {
+                try {
+                    if (!raw ||
+                        typeof raw.id !== 'string' ||
+                        !Array.isArray(raw.points) ||
+                        raw.points.length < 2 ||
+                        !raw.points.every(finitePair) ||
+                        !Number.isFinite(raw.width) ||
+                        raw.width <= 0 ||
+                        !Number.isFinite(raw.zBottom) ||
+                        !Number.isFinite(raw.zTop) ||
+                        raw.zTop <= raw.zBottom) {
+                        throw new Error('invalid pedway fields');
+                    }
+                    pedways.push({
+                        id: raw.id,
+                        name: typeof raw.name === 'string' && raw.name ? raw.name : null,
+                        points: raw.points.map(([x, y]) => [x, y]),
+                        width: raw.width,
+                        zBottom: raw.zBottom,
+                        zTop: raw.zTop
+                    });
+                }
+                catch (error) {
+                    warn(`Skipping 3D pedway ${raw?.id}: ${error.message}`);
+                }
+            }
+        }
+    }
+    return { origin: data.origin, buildings, pedways };
+}
+function emptyPedwayMeshData() {
+    return {
+        shellPositions: new Float32Array(0),
+        shellNormals: new Float32Array(0),
+        glassPositions: new Float32Array(0),
+        glassNormals: new Float32Array(0),
+        ribPositions: new Float32Array(0)
+    };
+}
+function cleanPedwayPolyline(points) {
+    if (points.length === 0)
+        return [];
+    const out = [[points[0][0], points[0][1]]];
+    for (let i = 1; i < points.length; i++) {
+        const prev = out[out.length - 1];
+        const p = points[i];
+        if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) >= 0.25) {
+            out.push([p[0], p[1]]);
+        }
+    }
+    return out;
+}
+function pushQuad(posArr, normArr, a, b, c, d, nx, ny, nz) {
+    posArr.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], a[0], a[1], a[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+    for (let i = 0; i < 6; i++)
+        normArr.push(nx, ny, nz);
+}
+function emitVerticalBand(posArr, normArr, p0, p1, z0, z1, nx, ny) {
+    pushQuad(posArr, normArr, [p0[0], p0[1], z0], [p1[0], p1[1], z0], [p1[0], p1[1], z1], [p0[0], p0[1], z1], nx, ny, 0);
+}
+function pushSegment(arr, x0, y0, z0, x1, y1, z1) {
+    arr.push(x0, y0, z0, x1, y1, z1);
+}
+function concatFloat32Arrays(arrays) {
+    let total = 0;
+    for (const arr of arrays)
+        total += arr.length;
+    const out = new Float32Array(total);
+    let offset = 0;
+    for (const arr of arrays) {
+        out.set(arr, offset);
+        offset += arr.length;
+    }
+    return out;
+}
+/** Build flat-shaded opaque shell, glazed side walls, and structural ribs for one elevated pedway. */
+export function buildPedwayGeometry(pedway) {
+    if (!Number.isFinite(pedway.width) || pedway.width <= 0 ||
+        !Number.isFinite(pedway.zBottom) || !Number.isFinite(pedway.zTop) ||
+        pedway.zTop <= pedway.zBottom) {
+        return emptyPedwayMeshData();
+    }
+    const pts = cleanPedwayPolyline(pedway.points);
+    const n = pts.length;
+    if (n < 2)
+        return emptyPedwayMeshData();
+    const segCount = n - 1;
+    const txs = new Float64Array(segCount);
+    const tys = new Float64Array(segCount);
+    const nxs = new Float64Array(segCount);
+    const nys = new Float64Array(segCount);
+    const segLens = new Float64Array(segCount);
+    for (let i = 0; i < segCount; i++) {
+        const dx = pts[i + 1][0] - pts[i][0];
+        const dy = pts[i + 1][1] - pts[i][1];
+        const len = Math.hypot(dx, dy);
+        segLens[i] = len;
+        const tx = dx / len;
+        const ty = dy / len;
+        txs[i] = tx;
+        tys[i] = ty;
+        // Unit right normal in XY (x east, y north)
+        nxs[i] = ty;
+        nys[i] = -tx;
+    }
+    const halfW = pedway.width * 0.5;
+    const leftPts = new Array(n);
+    const rightPts = new Array(n);
+    for (let i = 0; i < n; i++) {
+        let ox;
+        let oy;
+        if (i === 0) {
+            ox = halfW * nxs[0];
+            oy = halfW * nys[0];
+        }
+        else if (i === n - 1) {
+            ox = halfW * nxs[segCount - 1];
+            oy = halfW * nys[segCount - 1];
+        }
+        else {
+            let mx = nxs[i - 1] + nxs[i];
+            let my = nys[i - 1] + nys[i];
+            const mLen = Math.hypot(mx, my);
+            if (mLen < 1e-6) {
+                mx = nxs[i];
+                my = nys[i];
+            }
+            else {
+                mx /= mLen;
+                my /= mLen;
+            }
+            // Clamp miter factor to <= 2.0 so sharp bends never spike.
+            const denom = Math.max(mx * nxs[i] + my * nys[i], 0.5);
+            const scale = halfW / denom;
+            ox = scale * mx;
+            oy = scale * my;
+        }
+        leftPts[i] = [pts[i][0] - ox, pts[i][1] - oy];
+        rightPts[i] = [pts[i][0] + ox, pts[i][1] + oy];
+    }
+    const zB = pedway.zBottom;
+    const zT = pedway.zTop;
+    const height = zT - zB;
+    const zFT = zB + Math.min(0.45, height * 0.18);
+    const zRB = zT - Math.min(0.40, height * 0.16);
+    const shellPos = [];
+    const shellNorm = [];
+    const glassPos = [];
+    const glassNorm = [];
+    const ribs = [];
+    for (let i = 0; i < segCount; i++) {
+        const L0 = leftPts[i];
+        const L1 = leftPts[i + 1];
+        const R0 = rightPts[i];
+        const R1 = rightPts[i + 1];
+        const nx = nxs[i];
+        const ny = nys[i];
+        // Roof top (+Z) and floor underside (-Z)
+        pushQuad(shellPos, shellNorm, [L0[0], L0[1], zT], [R0[0], R0[1], zT], [R1[0], R1[1], zT], [L1[0], L1[1], zT], 0, 0, 1);
+        pushQuad(shellPos, shellNorm, [L0[0], L0[1], zB], [L1[0], L1[1], zB], [R1[0], R1[1], zB], [R0[0], R0[1], zB], 0, 0, -1);
+        // Right (+N_i) and left (-N_i) fascia bands & glazed walls
+        emitVerticalBand(shellPos, shellNorm, R0, R1, zB, zFT, nx, ny);
+        emitVerticalBand(shellPos, shellNorm, R0, R1, zRB, zT, nx, ny);
+        emitVerticalBand(glassPos, glassNorm, R0, R1, zFT, zRB, nx, ny);
+        emitVerticalBand(shellPos, shellNorm, L1, L0, zB, zFT, -nx, -ny);
+        emitVerticalBand(shellPos, shellNorm, L1, L0, zRB, zT, -nx, -ny);
+        emitVerticalBand(glassPos, glassNorm, L1, L0, zFT, zRB, -nx, -ny);
+        // Longitudinal rails along left and right edges
+        for (const z of [zB, zFT, zRB, zT]) {
+            pushSegment(ribs, L0[0], L0[1], z, L1[0], L1[1], z);
+            pushSegment(ribs, R0[0], R0[1], z, R1[0], R1[1], z);
+        }
+        // Intermediate vertical mullions across glazed opening
+        const steps = Math.max(1, Math.round(segLens[i] / 3.5));
+        for (let k = 1; k < steps; k++) {
+            const t = k / steps;
+            const lx = L0[0] + (L1[0] - L0[0]) * t;
+            const ly = L0[1] + (L1[1] - L0[1]) * t;
+            const rx = R0[0] + (R1[0] - R0[0]) * t;
+            const ry = R0[1] + (R1[1] - R0[1]) * t;
+            pushSegment(ribs, lx, ly, zFT, lx, ly, zRB);
+            pushSegment(ribs, rx, ry, zFT, rx, ry, zRB);
+        }
+    }
+    // End caps: start (-T_0) and end (+T_{segCount-1})
+    emitVerticalBand(shellPos, shellNorm, leftPts[0], rightPts[0], zB, zT, -txs[0], -tys[0]);
+    emitVerticalBand(shellPos, shellNorm, rightPts[n - 1], leftPts[n - 1], zB, zT, txs[segCount - 1], tys[segCount - 1]);
+    // Full-height corner posts at every vertex and horizontal end crossbars
+    for (let i = 0; i < n; i++) {
+        pushSegment(ribs, leftPts[i][0], leftPts[i][1], zB, leftPts[i][0], leftPts[i][1], zT);
+        pushSegment(ribs, rightPts[i][0], rightPts[i][1], zB, rightPts[i][0], rightPts[i][1], zT);
+    }
+    for (const endIdx of [0, n - 1]) {
+        pushSegment(ribs, leftPts[endIdx][0], leftPts[endIdx][1], zB, rightPts[endIdx][0], rightPts[endIdx][1], zB);
+        pushSegment(ribs, leftPts[endIdx][0], leftPts[endIdx][1], zT, rightPts[endIdx][0], rightPts[endIdx][1], zT);
+    }
+    return {
+        shellPositions: new Float32Array(shellPos),
+        shellNormals: new Float32Array(shellNorm),
+        glassPositions: new Float32Array(glassPos),
+        glassNormals: new Float32Array(glassNorm),
+        ribPositions: new Float32Array(ribs)
+    };
+}
+/** Build and concatenate 3D pedway meshes for all campus pedways. */
+export function buildPedwaysGeometry(pedways) {
+    if (pedways.length === 0)
+        return emptyPedwayMeshData();
+    const parts = pedways.map(buildPedwayGeometry);
+    return {
+        shellPositions: concatFloat32Arrays(parts.map(p => p.shellPositions)),
+        shellNormals: concatFloat32Arrays(parts.map(p => p.shellNormals)),
+        glassPositions: concatFloat32Arrays(parts.map(p => p.glassPositions)),
+        glassNormals: concatFloat32Arrays(parts.map(p => p.glassNormals)),
+        ribPositions: concatFloat32Arrays(parts.map(p => p.ribPositions))
+    };
 }
 /** Compute area-weighted, crease-angle-aware smooth vertex normals for a flat
  *  non-indexed triangle list. Adjacent faces within `creaseAngleDeg` blend;

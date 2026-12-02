@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import {
+    buildPedwayGeometry, buildPedwaysGeometry,
     clampCenter, computeSmoothNormals, decodeFloat32, decodeUint8, leafletToMaplibre, maplibreToLeaflet,
     normalizeName, parseCampusBuildings, routeGeoJSON, toPadding
 } from '../MapApp/wwwroot/map3d-data.mjs';
@@ -245,13 +246,241 @@ test('computeSmoothNormals handles degenerate triangles and empty input', () => 
     }
 });
 
+test('parseCampusBuildings parses pedways with backwards compatibility and validation', () => {
+    const tri = [0, 0, 0, 10, 0, 0, 10, 10, 0];
+
+    // Omitted pedways defaults to []
+    const omitted = parseCampusBuildings({
+        version: 2,
+        origin: [-113.5255, 53.5264],
+        buildings: [{ id: 'way/1', name: 'Hall', center: [-113.5255, 53.5264], height: 10, positions: encode(tri) }]
+    });
+    assert.deepEqual(omitted.pedways, []);
+
+    // Non-array pedways warns and falls back to []
+    const nonArrayWarnings = [];
+    const nonArray = parseCampusBuildings({
+        version: 2,
+        origin: [-113.5255, 53.5264],
+        buildings: [],
+        pedways: 'invalid'
+    }, msg => nonArrayWarnings.push(msg));
+    assert.deepEqual(nonArray.pedways, []);
+    assert.equal(nonArrayWarnings.length, 1);
+
+    // Valid and malformed pedway entries
+    const warnings = [];
+    const parsed = parseCampusBuildings({
+        version: 2,
+        origin: [-113.5255, 53.5264],
+        buildings: [],
+        pedways: [
+            { id: 'ped/ok-1', name: 'CAB-SAB Link', points: [[0, 0], [20, 0]], width: 4.5, zBottom: 4.5, zTop: 8.0 },
+            { id: 'ped/ok-2', name: '', points: [[0, 0], [5, 5], [10, 5]], width: 3.0, zBottom: 5.0, zTop: 8.5 },
+            { id: 'ped/too-few', name: null, points: [[0, 0]], width: 4, zBottom: 4, zTop: 8 },
+            { id: 'ped/nan-pt', name: null, points: [[0, 0], [NaN, 5]], width: 4, zBottom: 4, zTop: 8 },
+            { id: 'ped/zero-width', name: null, points: [[0, 0], [5, 0]], width: 0, zBottom: 4, zTop: 8 },
+            { id: 'ped/bad-z', name: null, points: [[0, 0], [5, 0]], width: 4, zBottom: 8, zTop: 8 }
+        ]
+    }, msg => warnings.push(msg));
+
+    assert.deepEqual(parsed.pedways.map(p => p.id), ['ped/ok-1', 'ped/ok-2']);
+    assert.equal(parsed.pedways[0].name, 'CAB-SAB Link');
+    assert.equal(parsed.pedways[1].name, null);
+    assert.deepEqual(parsed.pedways[0].points, [[0, 0], [20, 0]]);
+    assert.equal(warnings.length, 4);
+});
+
+const triCrossNormal = (pos, base) => {
+    const ax = pos[base + 3] - pos[base];
+    const ay = pos[base + 4] - pos[base + 1];
+    const az = pos[base + 5] - pos[base + 2];
+    const bx = pos[base + 6] - pos[base];
+    const by = pos[base + 7] - pos[base + 1];
+    const bz = pos[base + 8] - pos[base + 2];
+    const cx = ay * bz - az * by;
+    const cy = az * bx - ax * bz;
+    const cz = ax * by - ay * bx;
+    const len = Math.hypot(cx, cy, cz);
+    return [cx / len, cy / len, cz / len, len];
+};
+
+test('buildPedwayGeometry produces watertight outward-wound geometry for straight pedway', () => {
+    const pedway = {
+        id: 'ped/straight',
+        name: 'Straight Link',
+        points: [[0, 0], [14, 0]],
+        width: 4,
+        zBottom: 4.5,
+        zTop: 8.0
+    };
+    const mesh = buildPedwayGeometry(pedway);
+
+    assert.ok(mesh.shellPositions.length > 0);
+    assert.equal(mesh.shellPositions.length, mesh.shellNormals.length);
+    assert.equal(mesh.shellPositions.length % 9, 0);
+
+    assert.ok(mesh.glassPositions.length > 0);
+    assert.equal(mesh.glassPositions.length, mesh.glassNormals.length);
+    assert.equal(mesh.glassPositions.length % 9, 0);
+
+    assert.ok(mesh.ribPositions.length > 0);
+    assert.equal(mesh.ribPositions.length % 6, 0);
+
+    for (const buf of [mesh.shellPositions, mesh.shellNormals, mesh.glassPositions, mesh.glassNormals, mesh.ribPositions]) {
+        assert.ok(buf.every(Number.isFinite));
+    }
+
+    for (let i = 2; i < mesh.shellPositions.length; i += 3) {
+        assert.ok(mesh.shellPositions[i] >= pedway.zBottom - 1e-5 && mesh.shellPositions[i] <= pedway.zTop + 1e-5);
+    }
+    for (let i = 2; i < mesh.ribPositions.length; i += 3) {
+        assert.ok(mesh.ribPositions[i] >= pedway.zBottom - 1e-5 && mesh.ribPositions[i] <= pedway.zTop + 1e-5);
+    }
+    for (let i = 2; i < mesh.glassPositions.length; i += 3) {
+        assert.ok(mesh.glassPositions[i] > pedway.zBottom + 1e-4 && mesh.glassPositions[i] < pedway.zTop - 1e-4);
+    }
+
+    let roofCount = 0;
+    let undersideCount = 0;
+    let sideShellCount = 0;
+    let capCount = 0;
+
+    for (let b = 0; b < mesh.shellPositions.length; b += 9) {
+        const [gx, gy, gz, area2] = triCrossNormal(mesh.shellPositions, b);
+        assert.ok(area2 > 1e-4, 'non-degenerate shell triangle');
+        for (let v = 0; v < 3; v++) {
+            const sn = mesh.shellNormals.slice(b + v * 3, b + v * 3 + 3);
+            assertVecClose(sn, [gx, gy, gz], 1e-5, `shell tri ${b / 9} v${v}`);
+        }
+        const z0 = mesh.shellPositions[b + 2];
+        const z1 = mesh.shellPositions[b + 5];
+        const z2 = mesh.shellPositions[b + 8];
+        if (Math.abs(z0 - pedway.zTop) < 1e-4 && Math.abs(z1 - pedway.zTop) < 1e-4 && Math.abs(z2 - pedway.zTop) < 1e-4) {
+            roofCount++;
+            assertVecClose([gx, gy, gz], [0, 0, 1], 1e-5, 'roof normal');
+        } else if (Math.abs(z0 - pedway.zBottom) < 1e-4 && Math.abs(z1 - pedway.zBottom) < 1e-4 && Math.abs(z2 - pedway.zBottom) < 1e-4) {
+            undersideCount++;
+            assertVecClose([gx, gy, gz], [0, 0, -1], 1e-5, 'underside normal');
+        } else if (Math.abs(gx) > 0.9) {
+            capCount++;
+        } else {
+            sideShellCount++;
+            assert.ok(Math.abs(gy) > 0.9 && Math.abs(gz) < 1e-5);
+        }
+    }
+
+    assert.equal(roofCount, 2);
+    assert.equal(undersideCount, 2);
+    assert.equal(capCount, 4);
+    assert.equal(sideShellCount, 8);
+
+    // Glass walls along +Y (left) and -Y (right)
+    assert.equal(mesh.glassPositions.length / 9, 4);
+    for (let b = 0; b < mesh.glassPositions.length; b += 9) {
+        const [gx, gy, gz, area2] = triCrossNormal(mesh.glassPositions, b);
+        assert.ok(area2 > 1e-4, 'non-degenerate glass triangle');
+        assert.ok(Math.abs(gy) > 0.99 && Math.abs(gx) < 1e-5 && Math.abs(gz) < 1e-5);
+        for (let v = 0; v < 3; v++) {
+            const gn = mesh.glassNormals.slice(b + v * 3, b + v * 3 + 3);
+            assertVecClose(gn, [gx, gy, gz], 1e-5, `glass tri ${b / 9} v${v}`);
+        }
+    }
+});
+
+const distPointToSegment2D = (px, py, ax, ay, bx, by) => {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq === 0) return Math.hypot(px - ax, py - ay);
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+};
+
+test('buildPedwayGeometry clamps miters on sharp bends and places mullions', () => {
+    const pts = [
+        [0, 0],
+        [14, 0],
+        [14, 14], // 90° bend
+        [14 - 14 * Math.cos(Math.PI / 6), 14 - 14 * Math.sin(Math.PI / 6)] // 150° sharp bend
+    ];
+    const pedway = {
+        id: 'ped/bent',
+        name: 'Bent Link',
+        points: pts,
+        width: 4,
+        zBottom: 5,
+        zTop: 8.5
+    };
+    const mesh = buildPedwayGeometry(pedway);
+    assert.ok(mesh.shellPositions.length > 0);
+    assert.ok(mesh.shellPositions.every(Number.isFinite));
+    assert.ok(mesh.glassPositions.every(Number.isFinite));
+    assert.ok(mesh.ribPositions.every(Number.isFinite));
+
+    // Miter clamping keeps all vertex offsets within <= 2 * (width / 2) = width
+    const maxOffset = pedway.width + 1e-4;
+    for (let i = 0; i < mesh.shellPositions.length; i += 3) {
+        const x = mesh.shellPositions[i];
+        const y = mesh.shellPositions[i + 1];
+        let minDist = Infinity;
+        for (let s = 0; s < pts.length - 1; s++) {
+            minDist = Math.min(minDist, distPointToSegment2D(x, y, pts[s][0], pts[s][1], pts[s + 1][0], pts[s + 1][1]));
+        }
+        assert.ok(minDist <= maxOffset, `miter distance ${minDist} exceeds ${maxOffset}`);
+    }
+
+    // Check intermediate vertical mullions along segments (14m -> steps=4 -> 3 mullions/side/seg = 18 mullion segments)
+    const H = pedway.zTop - pedway.zBottom;
+    const zFT = pedway.zBottom + Math.min(0.45, H * 0.18);
+    const zRB = pedway.zTop - Math.min(0.40, H * 0.16);
+    let mullionSegments = 0;
+    for (let i = 0; i < mesh.ribPositions.length; i += 6) {
+        const x0 = mesh.ribPositions[i], y0 = mesh.ribPositions[i + 1], z0 = mesh.ribPositions[i + 2];
+        const x1 = mesh.ribPositions[i + 3], y1 = mesh.ribPositions[i + 4], z1 = mesh.ribPositions[i + 5];
+        if (Math.hypot(x1 - x0, y1 - y0) < 1e-5 && Math.abs(z0 - zFT) < 1e-4 && Math.abs(z1 - zRB) < 1e-4) {
+            mullionSegments++;
+        }
+    }
+    assert.equal(mullionSegments, 18);
+});
+
+test('buildPedwayGeometry handles degenerate inputs and buildPedwaysGeometry concatenates meshes', () => {
+    const degenerate = buildPedwayGeometry({
+        id: 'ped/short',
+        name: null,
+        points: [[0, 0], [0.1, 0.1], [0.15, 0.1]],
+        width: 4,
+        zBottom: 4,
+        zTop: 8
+    });
+    assert.equal(degenerate.shellPositions.length, 0);
+    assert.equal(degenerate.shellNormals.length, 0);
+    assert.equal(degenerate.glassPositions.length, 0);
+    assert.equal(degenerate.glassNormals.length, 0);
+    assert.equal(degenerate.ribPositions.length, 0);
+
+    const p1 = { id: 'p1', name: null, points: [[0, 0], [10, 0]], width: 4, zBottom: 4, zTop: 7.5 };
+    const p2 = { id: 'p2', name: null, points: [[0, 10], [8, 10], [8, 18]], width: 3.5, zBottom: 5, zTop: 8.5 };
+    const m1 = buildPedwayGeometry(p1);
+    const m2 = buildPedwayGeometry(p2);
+    const combined = buildPedwaysGeometry([p1, p2]);
+
+    assert.equal(combined.shellPositions.length, m1.shellPositions.length + m2.shellPositions.length);
+    assert.equal(combined.shellNormals.length, m1.shellNormals.length + m2.shellNormals.length);
+    assert.equal(combined.glassPositions.length, m1.glassPositions.length + m2.glassPositions.length);
+    assert.equal(combined.glassNormals.length, m1.glassNormals.length + m2.glassNormals.length);
+    assert.equal(combined.ribPositions.length, m1.ribPositions.length + m2.ribPositions.length);
+    assert.deepEqual([...combined.shellPositions], [...m1.shellPositions, ...m2.shellPositions]);
+});
+
 const VALID_CATEGORIES = new Set(['modern', 'historic', 'residential', 'parking', 'default']);
 const dataUrl = new URL('../MapApp/wwwroot/3d/campus-buildings.json', import.meta.url);
 test('campus building data is sane', { skip: !existsSync(dataUrl) && 'campus-buildings.json not built' }, () => {
     const raw = JSON.parse(readFileSync(dataUrl, 'utf8'));
     assert.equal(raw.version, 2);
     const warnings = [];
-    const { origin, buildings } = parseCampusBuildings(raw, message => warnings.push(message));
+    const { origin, buildings, pedways } = parseCampusBuildings(raw, message => warnings.push(message));
     assert.deepEqual(warnings, []);
     assert.equal(buildings.length, raw.buildings.length);
     assert.ok(buildings.length > 0);
@@ -316,4 +545,30 @@ test('campus building data is sane', { skip: !existsSync(dataUrl) && 'campus-bui
     const names = new Set(buildings.map(building => normalizeName(building.name)));
     for (const name of ["Students' Union Building", 'Computing Science Centre', 'University Commons'])
         assert.ok(names.has(normalizeName(name)), `${name} has a 3D mesh`);
+
+    // Pedways are present, valid, and produce non-empty finite 3D geometry.
+    assert.ok(Array.isArray(raw.pedways), 'raw.pedways is an array');
+    assert.equal(pedways.length, raw.pedways.length);
+    assert.ok(pedways.length > 0, 'pedways are present');
+    assert.equal(new Set(pedways.map(p => p.id)).size, pedways.length, 'pedway ids are unique');
+    for (const pedway of pedways) {
+        assert.ok(pedway.points.length >= 2, `${pedway.id} has >= 2 points`);
+        for (const [x, y] of pedway.points) {
+            assert.ok(Number.isFinite(x) && Number.isFinite(y), `${pedway.id} point finite`);
+        }
+        assert.ok(pedway.width > 0 && pedway.width <= 20, `${pedway.id} width ${pedway.width}`);
+        assert.ok(pedway.zBottom > 0, `${pedway.id} zBottom ${pedway.zBottom}`);
+        assert.ok(pedway.zTop > pedway.zBottom, `${pedway.id} zTop ${pedway.zTop} > zBottom ${pedway.zBottom}`);
+    }
+    const pedwayMesh = buildPedwaysGeometry(pedways);
+    assert.ok(pedwayMesh.shellPositions.length > 0 && pedwayMesh.shellPositions.length % 9 === 0);
+    assert.ok(pedwayMesh.glassPositions.length > 0 && pedwayMesh.glassPositions.length % 9 === 0);
+    assert.ok(pedwayMesh.ribPositions.length > 0 && pedwayMesh.ribPositions.length % 6 === 0);
+    for (const buf of [
+        pedwayMesh.shellPositions, pedwayMesh.shellNormals,
+        pedwayMesh.glassPositions, pedwayMesh.glassNormals,
+        pedwayMesh.ribPositions
+    ]) {
+        assert.ok(buf.every(Number.isFinite), 'pedway mesh buffers are finite');
+    }
 });
