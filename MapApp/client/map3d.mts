@@ -5,7 +5,7 @@ import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map 
 import {
     clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
 } from './map3d-data.mjs';
-import type { Bounds, BuildingCategory, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
+import type { Bounds, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
 
 export type { LeafletView } from './map3d-data.mjs';
 export interface LatLon { lat: number; lon: number }
@@ -59,26 +59,16 @@ const HOVER_EMISSIVE = 0x303030;
 const EDGE_OPACITY = 0.25;
 const SHADOW_OPACITY = 0.22;
 const SUN_DIR = new THREE.Vector3(-0.45, -0.7, 1).normalize();
-const CATEGORY_INDEX: Record<BuildingCategory, number> = {
-    default: 0,
-    modern: 1,
-    historic: 2,
-    residential: 3,
-    parking: 4
-};
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
 const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t: number): number => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
-const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v2';
+const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v3';
 
 interface BuildingUniforms {
     uRoofColor: { value: THREE.Color };
     uBuildingHeight: { value: number };
-    uLevels: { value: number };
-    uCategory: { value: number };
-    uStateTintStrength: { value: number };
 }
 interface BuildingMesh { data: CampusBuilding; mesh: THREE.Mesh; material: THREE.MeshStandardMaterial; uniforms: BuildingUniforms; indoor: boolean; key: string }
 interface Hit { building: BuildingMesh; lngLat: { lat: number; lng: number } }
@@ -98,9 +88,6 @@ function createBuildingMaterial(uCameraPos: { value: THREE.Vector3 }, uniforms: 
         shader.uniforms.uCameraPos = uCameraPos;
         shader.uniforms.uRoofColor = uniforms.uRoofColor;
         shader.uniforms.uBuildingHeight = uniforms.uBuildingHeight;
-        shader.uniforms.uLevels = uniforms.uLevels;
-        shader.uniforms.uCategory = uniforms.uCategory;
-        shader.uniforms.uStateTintStrength = uniforms.uStateTintStrength;
 
         shader.vertexShader = shader.vertexShader
             .replace('#include <common>', `#include <common>
@@ -120,9 +107,6 @@ vAo = aAo;`)
             .replace('#include <common>', `#include <common>
 uniform vec3 uRoofColor;
 uniform float uBuildingHeight;
-uniform float uLevels;
-uniform float uCategory;
-uniform float uStateTintStrength;
 varying vec3 vModelPos;
 varying vec3 vModelNormal;
 varying float vAo;`)
@@ -140,73 +124,13 @@ float bldgReveal = bldgWallMask * bldgParapetGate * smoothstep(0.55, 0.70, bldgT
 diffuseColor.rgb = mix(diffuseColor.rgb, uRoofColor * 0.92, bldgParapet * 0.85);
 diffuseColor.rgb *= mix(1.0, 0.90, bldgReveal);
 
-vec3 bldgFaceCross = cross(dFdx(vModelPos), dFdy(vModelPos));
-vec3 bldgFaceNorm = length(bldgFaceCross) > 1e-8 ? normalize(bldgFaceCross) : bldgNorm;
-vec2 bldgHNorm = length(bldgFaceNorm.xy) > 1e-4 ? normalize(bldgFaceNorm.xy) : (length(bldgNorm.xy) > 1e-4 ? normalize(bldgNorm.xy) : vec2(1.0, 0.0));
-float bldgWallU = dot(vModelPos.xy, vec2(-bldgHNorm.y, bldgHNorm.x));
-float bldgWallZ = vModelPos.z;
-float bldgFloorH = clamp(uBuildingHeight / max(uLevels, 1.0), 2.8, 5.2);
-
-float bldgBayW = 3.4;
-float bldgWinW = 0.56;
-float bldgWinH = 0.50;
-bool bldgIsModern = uCategory > 0.5 && uCategory < 1.5;
-bool bldgIsHistoric = uCategory > 1.5 && uCategory < 2.5;
-bool bldgIsResidential = uCategory > 2.5 && uCategory < 3.5;
-bool bldgIsParking = uCategory > 3.5;
-if (bldgIsModern) {
-    bldgBayW = 3.6; bldgWinW = 0.76; bldgWinH = 0.58;
-} else if (bldgIsHistoric) {
-    bldgBayW = 3.0; bldgWinW = 0.46; bldgWinH = 0.52;
-} else if (bldgIsResidential) {
-    bldgBayW = 3.2; bldgWinW = 0.50; bldgWinH = 0.48;
-} else if (bldgIsParking) {
-    bldgBayW = 4.0; bldgWinW = 1.0; bldgWinH = 0.42;
-}
-
-float bldgUCell = fract(bldgWallU / bldgBayW);
-float bldgZCell = fract(bldgWallZ / bldgFloorH);
-float bldgPxHoriz = max(max(length(dFdx(vModelPos.xy)), length(dFdy(vModelPos.xy))), 1e-4);
-float bldgDu = bldgPxHoriz / bldgBayW;
-float bldgDz = max(fwidth(bldgWallZ), 1e-4) / bldgFloorH;
-float bldgAaFade = 1.0 - smoothstep(0.32, 1.05, max(bldgDu, bldgDz));
-
-float bldgUMask = bldgIsParking ? 1.0 : (1.0 - smoothstep(bldgWinW * 0.5 - bldgDu, bldgWinW * 0.5 + bldgDu, abs(bldgUCell - 0.5)));
-float bldgZMask = 1.0 - smoothstep(bldgWinH * 0.5 - bldgDz, bldgWinH * 0.5 + bldgDz, abs(bldgZCell - 0.52));
-
-float bldgPlinthEnd = smoothstep(bldgFloorH * 0.72, bldgFloorH * 1.02, bldgWallZ);
-float bldgTopEnd = smoothstep(0.55, 1.25, uBuildingHeight - bldgWallZ);
-float bldgHeightGate = smoothstep(4.5, 6.0, uBuildingHeight);
-float bldgFacadeZone = bldgWallMask * bldgPlinthEnd * bldgTopEnd * bldgHeightGate * bldgAaFade;
-
-float bldgPlinthDark = bldgWallMask * bldgHeightGate * (1.0 - smoothstep(bldgFloorH * 0.65, bldgFloorH * 0.95, bldgWallZ));
-diffuseColor.rgb *= mix(1.0, 0.87, bldgPlinthDark);
-
-float bldgSpandrelDist = min(bldgZCell, 1.0 - bldgZCell);
-float bldgSpandrel = bldgFacadeZone * (1.0 - smoothstep(0.03, 0.03 + bldgDz * 1.5, bldgSpandrelDist));
-diffuseColor.rgb *= mix(1.0, bldgIsHistoric ? 0.90 : 0.93, bldgSpandrel);
-
-float bldgOpeningMask = bldgFacadeZone * bldgUMask * bldgZMask;
-float bldgWinMask = bldgIsParking ? 0.0 : bldgOpeningMask;
-float bldgParkingSlit = bldgIsParking ? bldgOpeningMask : 0.0;
-
-vec3 bldgGlassTint = bldgIsModern ? vec3(0.085, 0.140, 0.215) : vec3(0.095, 0.145, 0.205);
-float bldgGlassMix = clamp(uStateTintStrength + (bldgIsModern ? 0.14 : 0.0), 0.0, 0.75);
-vec3 bldgGlassColor = mix(diffuseColor.rgb * 0.42, bldgGlassTint, bldgGlassMix);
-diffuseColor.rgb = mix(diffuseColor.rgb, bldgGlassColor, bldgWinMask * 0.88);
-diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.24, bldgParkingSlit * 0.88);
-
 float bldgGroundAo = mix(0.76, 1.0, smoothstep(0.0, 6.0, vModelPos.z));
 float bldgHFrac = clamp(vModelPos.z / max(uBuildingHeight, 1.0), 0.0, 1.0);
 float bldgTallLift = smoothstep(10.0, 45.0, uBuildingHeight);
 vec3 bldgHeightGrad = mix(vec3(1.0), vec3(1.045, 1.038, 1.022), bldgHFrac * (0.45 + 0.55 * bldgTallLift));
 diffuseColor.rgb *= bldgGroundAo * bldgHeightGrad;`)
             .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-roughnessFactor = mix(0.78, 0.90, bldgIsRoof);
-roughnessFactor = mix(roughnessFactor, 0.24, bldgWinMask);
-roughnessFactor = mix(roughnessFactor, 0.94, bldgParkingSlit);`)
-            .replace('#include <metalnessmap_fragment>', `#include <metalnessmap_fragment>
-metalnessFactor = mix(0.02, 0.16, bldgWinMask);`)
+roughnessFactor = mix(0.78, 0.90, bldgIsRoof);`)
             .replace('#include <aomap_fragment>', `#include <aomap_fragment>
 float bldgBakedAo = mix(0.55, 1.0, vAo);
 reflectedLight.indirectDiffuse *= bldgBakedAo;
@@ -252,8 +176,8 @@ export function createMap3d(options: Map3dOptions): Map3d {
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.bias = -0.0004;
-    sun.shadow.normalBias = 0.25;
+    sun.shadow.bias = -0.0002;
+    sun.shadow.normalBias = 0.05;
     sun.shadow.camera.up.set(0, 0, 1);
     const fill = new THREE.DirectionalLight(0xdbe7f6, 0.42);
     fill.position.set(0.55, 0.65, 0.6);
@@ -491,16 +415,13 @@ export function createMap3d(options: Map3dOptions): Map3d {
             const key = normalizeName(item.name);
             const uniforms: BuildingUniforms = {
                 uRoofColor: { value: new THREE.Color(ROOF_COLORS.base) },
-                uBuildingHeight: { value: item.height },
-                uLevels: { value: item.levels },
-                uCategory: { value: CATEGORY_INDEX[item.category] ?? 0 },
-                uStateTintStrength: { value: 0.46 }
+                uBuildingHeight: { value: item.height }
             };
             const material = createBuildingMaterial(uCameraPos, uniforms);
             const mesh = new THREE.Mesh(geometry, material);
             mesh.matrixAutoUpdate = false;
             mesh.castShadow = true;
-            mesh.receiveShadow = true;
+            mesh.receiveShadow = false;
             scene.add(mesh);
 
             const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
@@ -623,7 +544,6 @@ export function createMap3d(options: Map3dOptions): Map3d {
             building.material.color.set(COLORS[state]);
             building.material.emissive.setHex(building === hovered ? HOVER_EMISSIVE : 0);
             building.uniforms.uRoofColor.value.set(ROOF_COLORS[state]);
-            building.uniforms.uStateTintStrength.value = (state === 'start' || state === 'end') ? 0.30 : 0.46;
         }
         map.triggerRepaint();
     }
