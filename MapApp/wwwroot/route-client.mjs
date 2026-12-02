@@ -1,8 +1,10 @@
-export async function requestCampusRoute(start, end, { preferIndoor = false, avoidSub = false } = {}) {
+export async function requestCampusRoute(start, end, { preferIndoor = false, avoidSub = false, avoidBuildings } = {}) {
     const params = new URLSearchParams({
         slat: String(start.lat), slon: String(start.lon), elat: String(end.lat), elon: String(end.lon),
         preferIndoor: String(preferIndoor), avoidSub: String(avoidSub), includeCost: 'true'
     });
+    if (avoidBuildings?.length)
+        params.set('avoidBuildings', avoidBuildings.join(','));
     if (start.name)
         params.set('startName', start.name);
     if (end.name)

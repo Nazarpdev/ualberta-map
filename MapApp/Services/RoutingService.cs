@@ -1,6 +1,7 @@
 using NetTopologySuite.Features;
 using NetTopologySuite.Geometries;
 using NetTopologySuite.IO;
+using NetTopologySuite.Operation.Distance;
 
 namespace MapApp.Services
 {
@@ -11,17 +12,21 @@ namespace MapApp.Services
         {
             public static implicit operator Node(Coordinate position) => new(position);
         }
-        private readonly Dictionary<Node, List<(Node neighbor, double distance, bool indoor)>> _graph = new();
+        private readonly Dictionary<Node, List<(Node neighbor, double distance, bool indoor, bool walkable)>> _graph = new();
         private readonly List<(Coordinate a, Coordinate b, bool indoor)> _walkways = new();
         private readonly List<Geometry> _buildings = new();
         private readonly List<Geometry> _subBuildings = new();
         private readonly Dictionary<string, Geometry> _locations = new();
+        private readonly Dictionary<string, List<Geometry>> _namedBuildings = new();
         private readonly Dictionary<Geometry, List<Node>> _connections = new();
         private readonly Dictionary<Geometry, List<Node>> _interiorCorners = new();
         private readonly Dictionary<Geometry, Geometry> _visibilityAreas = new();
         private const double EdgeSnapTolerance = 0.00001;
+        // About 35 m: reach for named buildings that have no mapped entrance.
+        private const double NearestWalkwayRange = 0.00035;
         // This penalty also bounds the preferred route to 1.5x the shortest distance.
         private const double OutdoorCostMultiplier = 1.5;
+        private const double NonWalkableCostMultiplier = 2.5;
         private static readonly HashSet<string> PedestrianHighways = new(StringComparer.OrdinalIgnoreCase)
         {
             "footway", "path", "pedestrian", "steps", "cycleway"
@@ -51,15 +56,24 @@ namespace MapApp.Services
             {
                 var geometry = feature.Geometry;
                 var name = Tag(feature, "name");
-                if (name != null) _locations[name] = geometry;
                 if (geometry is Polygon or MultiPolygon && Tag(feature, "building") != null)
                 {
                     _buildings.Add(geometry);
                     if (name == "Students' Union Building") _subBuildings.Add(geometry);
+                    if (name != null)
+                    {
+                        // Duplicate names are separate footprints; the largest is the search result.
+                        if (!_namedBuildings.TryAdd(name, [geometry])) _namedBuildings[name].Add(geometry);
+                        if (!_locations.TryGetValue(name, out var known) || geometry.Area > known.Area)
+                            _locations[name] = geometry;
+                    }
                 }
                 if (geometry is Point point && Tag(feature, "entrance") is string entrance
                     && entrance is not ("no" or "emergency" or "exit"))
+                {
                     entrances.Add(point.Coordinate);
+                    if (name != null) _locations.TryAdd(name, geometry);
+                }
                 if (geometry is not LineString line) continue;
 
                 var walkable = PedestrianHighways.Contains(Tag(feature, "highway") ?? "")
@@ -71,7 +85,7 @@ namespace MapApp.Services
                 var coords = line.Coordinates;
                 for (int i = 0; i < coords.Length - 1; i++)
                 {
-                    AddEdge(_graph, coords[i], coords[i + 1], walkable && covered);
+                    AddEdge(_graph, coords[i], coords[i + 1], walkable && covered, walkable);
                     if (walkable) _walkways.Add((coords[i], coords[i + 1], covered));
                 }
                 if (walkable) pedestrian.UnionWith(coords);
@@ -101,7 +115,7 @@ namespace MapApp.Services
                     for (int j = i + 1; j < interiorNodes.Count; j++)
                     {
                         if (VisibleInside(building, interiorNodes[i].Position, interiorNodes[j].Position))
-                            AddEdge(_graph, interiorNodes[i], interiorNodes[j], indoor: true);
+                            AddEdge(_graph, interiorNodes[i], interiorNodes[j], indoor: true, walkable: true);
                     }
             }
         }
@@ -150,8 +164,8 @@ namespace MapApp.Services
             return _visibilityAreas[building].Covers(new LineString([Snap(a), Snap(b)]));
         }
 
-        private static void AddEdge(Dictionary<Node, List<(Node neighbor, double distance, bool indoor)>> graph,
-            Node a, Node b, bool indoor = false)
+        private static void AddEdge(Dictionary<Node, List<(Node neighbor, double distance, bool indoor, bool walkable)>> graph,
+            Node a, Node b, bool indoor = false, bool walkable = true)
         {
             if (!graph.ContainsKey(a)) graph[a] = [];
             if (!graph.ContainsKey(b)) graph[b] = [];
@@ -160,25 +174,39 @@ namespace MapApp.Services
             var dx = (b.Position.X - a.Position.X) * Math.Cos((a.Position.Y + b.Position.Y) * Math.PI / 360);
             var dy = b.Position.Y - a.Position.Y;
             var distance = Math.Sqrt(dx * dx + dy * dy) * Math.PI / 180 * 6371000;
-            graph[a].Add((b, distance, indoor));
-            graph[b].Add((a, distance, indoor));
+            graph[a].Add((b, distance, indoor, walkable));
+            graph[b].Add((a, distance, indoor, walkable));
         }
 
-        private Geometry? BuildingAt(Coordinate point, string? name)
+        // A named request may span several footprints (e.g. a MultiPolygon campus building).
+        private List<Geometry> BuildingsAt(Coordinate point, string? name)
         {
-            if (name != null && _locations.TryGetValue(name, out var geometry) && _connections.ContainsKey(geometry))
-                return geometry;
-            return _buildings.FirstOrDefault(b => b.Covers(new Point(point)));
+            if (name != null && _namedBuildings.TryGetValue(name, out var named)) return named;
+            var building = _buildings.FirstOrDefault(b => b.Covers(new Point(point)));
+            return building == null ? [] : [building];
         }
 
-        private Dictionary<Node, double> Attach(Coordinate point, Geometry? building, bool named,
-            Dictionary<Node, List<(Node neighbor, double distance, bool indoor)>> graph, out Coordinate? projection)
+        private HashSet<Geometry> AvoidedBuildings(bool avoidSub, string? avoidBuildings)
+        {
+            var avoided = avoidSub ? _subBuildings.ToHashSet() : [];
+            foreach (var name in (avoidBuildings ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                if (_namedBuildings.TryGetValue(name, out var footprints)) avoided.UnionWith(footprints);
+            return avoided;
+        }
+
+        private Dictionary<Node, double> Attach(Coordinate point, List<Geometry> buildings, bool named,
+            Dictionary<Node, List<(Node neighbor, double distance, bool indoor, bool walkable)>> graph, out Coordinate? projection)
         {
             projection = null;
-            if (building != null)
+            if (buildings.Count > 0 && named)
             {
+                var nodes = buildings.SelectMany(b => _connections[b]).Distinct().ToList();
+                return nodes.Count > 0 ? nodes.ToDictionary(c => c, _ => 0.0) : AttachNearestWalkway(buildings, graph);
+            }
+            if (buildings.Count > 0)
+            {
+                var building = buildings[0];
                 var nodes = _connections[building];
-                if (named) return nodes.ToDictionary(c => c, _ => 0.0);
                 // A pin on an existing route splits that route's edges. Giving it
                 // additional visibility links would make a through-route cheaper
                 // only after the user inserts a waypoint on it.
@@ -199,9 +227,27 @@ namespace MapApp.Services
                 foreach (var node in nodes)
                     if (point.Equals2D(node.Position) || VisibleInside(building, point, node.Position))
                         AddEdge(graph, point, node, indoor: true);
+                if (nodes.Count == 0)
+                {
+                    var fallback = AttachNearestWalkway([building], graph);
+                    if (fallback.Count > 0)
+                    {
+                        var boundary = fallback.Keys.First();
+                        if (point.Equals2D(boundary.Position) || VisibleInside(building, point, boundary.Position))
+                            AddEdge(graph, point, boundary, indoor: true);
+                        foreach (var corner in _interiorCorners[building])
+                            if (boundary.Position.Equals2D(corner.Position) || VisibleInside(building, boundary.Position, corner.Position))
+                                AddEdge(graph, boundary, corner, indoor: true);
+                    }
+                }
                 foreach (var corner in _interiorCorners[building])
                     if (point.Equals2D(corner.Position) || VisibleInside(building, point, corner.Position))
                         AddEdge(graph, point, corner, indoor: true);
+                if (!graph.ContainsKey(point) && nodes.Count == 0 && _walkways.Count > 0)
+                {
+                    var nearest = AttachNearestWalkway([building], graph).Keys.FirstOrDefault();
+                    if (nearest != null) AddEdge(graph, point, nearest, indoor: true);
+                }
                 return graph.ContainsKey(point) ? new() { [point] = 0 } : new();
             }
 
@@ -226,36 +272,69 @@ namespace MapApp.Services
             return new();
         }
 
+        // Request-local fallback for named buildings without a mapped door: link the footprint
+        // to the nearest walkway within ~35 m, unless the connector would cross another building.
+        private Dictionary<Node, double> AttachNearestWalkway(List<Geometry> buildings,
+            Dictionary<Node, List<(Node neighbor, double distance, bool indoor, bool walkable)>> graph)
+        {
+            var buildingSet = buildings.ToHashSet();
+            var candidates = buildings.SelectMany(building =>
+            {
+                var area = building.EnvelopeInternal.Copy();
+                area.ExpandBy(NearestWalkwayRange);
+                return _walkways.Where(edge => area.Intersects(edge.a, edge.b)
+                    && graph[edge.a].Any(e => e.neighbor.Position.Equals2D(edge.b))).Select(edge =>
+                {
+                    var nearest = DistanceOp.NearestPoints(building, new LineString([edge.a, edge.b]));
+                    return (edge, boundary: nearest[0], projected: nearest[1], distance: nearest[0].Distance(nearest[1]));
+                });
+            }).Where(c => c.distance <= NearestWalkwayRange).OrderBy(c => c.distance);
+            foreach (var candidate in candidates)
+            {
+                var connector = new LineString([candidate.boundary, candidate.projected]);
+                if (_buildings.Any(b => !buildingSet.Contains(b) && connector.Length > 0 && connector.Relate(b, "T********"))) continue;
+                AddEdge(graph, candidate.boundary, candidate.projected);
+                AddEdge(graph, candidate.projected, candidate.edge.a, candidate.edge.indoor);
+                AddEdge(graph, candidate.projected, candidate.edge.b, candidate.edge.indoor);
+                return new() { [candidate.boundary] = 0 };
+            }
+            return new();
+        }
+
         public List<double[]> GetRoute(double slat, double slon, double elat, double elon,
-            string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false)
-            => GetRouteDetails(slat, slon, elat, elon, startName, endName, avoidSub, preferIndoor).Coordinates;
+            string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false,
+            string? avoidBuildings = null)
+            => GetRouteDetails(slat, slon, elat, elon, startName, endName, avoidSub, preferIndoor, avoidBuildings).Coordinates;
 
         public record RouteDetails(List<double[]> Coordinates, double Cost);
 
         public RouteDetails GetRouteDetails(double slat, double slon, double elat, double elon,
-            string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false)
+            string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false,
+            string? avoidBuildings = null)
         {
             var requestedStart = new Coordinate(slon, slat);
             var requestedEnd = new Coordinate(elon, elat);
-            var startBuilding = BuildingAt(requestedStart, startName);
-            var endBuilding = BuildingAt(requestedEnd, endName);
+            var startBuildings = BuildingsAt(requestedStart, startName);
+            var endBuildings = BuildingsAt(requestedEnd, endName);
             // Request-local edges keep concurrent routes from modifying the singleton graph.
-            var graph = _graph.ToDictionary(p => p.Key, p => new List<(Node neighbor, double distance, bool indoor)>(p.Value));
-            // Indoor requests hand off at a specific SUB entrance. Their campus leg
-            // must not enter another door and take the old footprint shortcut through SUB.
-            if (avoidSub)
+            var graph = _graph.ToDictionary(p => p.Key, p => new List<(Node neighbor, double distance, bool indoor, bool walkable)>(p.Value));
+            // Indoor requests hand off at a specific entrance. Their campus leg must not
+            // enter another door and take the old footprint shortcut through that building.
+            var avoided = AvoidedBuildings(avoidSub, avoidBuildings);
+            if (avoided.Count > 0)
             {
                 foreach (var (node, edges) in graph)
-                    edges.RemoveAll(edge => _subBuildings.Any(building =>
+                    edges.RemoveAll(edge => avoided.Any(building =>
                         new LineString([node.Position, edge.neighbor.Position]).Relate(building, "T********")));
-                if (startBuilding != null && _subBuildings.Contains(startBuilding)) startBuilding = null;
-                if (endBuilding != null && _subBuildings.Contains(endBuilding)) endBuilding = null;
+                startBuildings = startBuildings.Where(b => !avoided.Contains(b)).ToList();
+                endBuildings = endBuildings.Where(b => !avoided.Contains(b)).ToList();
             }
-            var starts = Attach(requestedStart, startBuilding, startName != null, graph, out var startProjection);
-            var ends = Attach(requestedEnd, endBuilding, endName != null, graph, out var endProjection);
-            if (startBuilding != null && ReferenceEquals(startBuilding, endBuilding)
+            var starts = Attach(requestedStart, startBuildings, startName != null, graph, out var startProjection);
+            var ends = Attach(requestedEnd, endBuildings, endName != null, graph, out var endProjection);
+            if (startBuildings.Count == 1 && endBuildings.Count == 1
+                && ReferenceEquals(startBuildings[0], endBuildings[0])
                 && startName == null && endName == null
-                && startBuilding.Covers(new LineString([requestedStart, requestedEnd])))
+                && startBuildings[0].Covers(new LineString([requestedStart, requestedEnd])))
             {
                 AddEdge(graph, requestedStart, requestedEnd, indoor: true);
                 var cost = graph[requestedStart].FirstOrDefault(e => e.neighbor.Position.Equals2D(requestedEnd)).distance;
@@ -266,8 +345,8 @@ namespace MapApp.Services
             // Join projections on the same mapped segment without a detour to its vertices.
             if (startProjection != null && endProjection != null)
             {
-                foreach (var edge in _walkways.Where(e => new LineSegment(e.a, e.b).Distance(startProjection) < 1e-12
-                    && new LineSegment(e.a, e.b).Distance(endProjection) < 1e-12))
+                foreach (var edge in _walkways.Where(e => new LineSegment(e.a, e.b).Distance(startProjection) < 1e-9
+                    && new LineSegment(e.a, e.b).Distance(endProjection) < 1e-9))
                     AddEdge(graph, startProjection, endProjection, edge.indoor);
             }
 
@@ -280,9 +359,11 @@ namespace MapApp.Services
             {
                 if (cost > dist[current]) continue;
                 if (ends.ContainsKey(current)) { end = current; break; }
-                foreach (var (neighbor, distance, indoor) in graph[current])
+                foreach (var (neighbor, distance, indoor, walkable) in graph[current])
                 {
-                    var next = cost + distance * (preferIndoor && !indoor ? OutdoorCostMultiplier : 1);
+                    // Car streets stay usable for short crossings but keep their penalty relative to footpaths even when indoor routes are preferred.
+                    var multiplier = (preferIndoor && !indoor ? OutdoorCostMultiplier : 1.0) * (walkable ? 1.0 : NonWalkableCostMultiplier);
+                    var next = cost + distance * multiplier;
                     if (dist.TryGetValue(neighbor, out var known) && next >= known) continue;
                     dist[neighbor] = next;
                     prev[neighbor] = current;
@@ -298,8 +379,8 @@ namespace MapApp.Services
                 if (path.Count == 0 || !path[^1].Equals2D(node.Position)) path.Add(node.Position);
             // Only named buildings stop at their edge. Markers always retain exact coordinates.
             var accessPath = path.ToList();
-            if (startName != null && startBuilding != null) TrimBuilding(path, startBuilding, true);
-            if (endName != null && endBuilding != null) TrimBuilding(path, endBuilding, false);
+            if (startName != null && startBuildings.Count > 0) TrimBuilding(path, startBuildings, true);
+            if (endName != null && endBuildings.Count > 0) TrimBuilding(path, endBuildings, false);
             // Adjacent buildings share an edge, so trimming both ends can collapse
             // an indoor doorway crossing to a single point. Keep its access nodes
             // to give named-building requests a visible route through the doorway.
@@ -307,15 +388,16 @@ namespace MapApp.Services
             return new(path.Select(c => new[] { c.Y, c.X }).ToList(), dist[end]);
         }
 
-        private static void TrimBuilding(List<Coordinate> path, Geometry building, bool start)
+        private static void TrimBuilding(List<Coordinate> path, List<Geometry> buildings, bool start)
         {
             if (start) path.Reverse();
             for (int i = 0; i < path.Count - 1; i++)
             {
                 var segment = new LineString([path[i], path[i + 1]]);
-                var crossing = building.Boundary.Intersection(segment);
-                if (crossing.IsEmpty) continue;
-                var edge = crossing.Coordinates.MinBy(c => c.Distance(path[i]))!;
+                // The path may cross whichever footprint of a multi-part building it meets first.
+                var edge = buildings.SelectMany(b => b.Boundary.Intersection(segment).Coordinates)
+                    .MinBy(c => c.Distance(path[i]));
+                if (edge == null) continue;
                 path.RemoveRange(i + 1, path.Count - i - 1);
                 if (!path[^1].Equals2D(edge)) path.Add(edge);
                 break;

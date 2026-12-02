@@ -7,3 +7,5 @@ node_modules/
 # .NET build artifacts
 bin/
 obj/
+backups/
+__pycache__/

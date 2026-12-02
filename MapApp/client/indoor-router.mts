@@ -63,6 +63,10 @@ export type SquarePairs = [number, number][];
 export interface IndoorSpace {
     name: string;
     category: string;
+    /** Schematic fill used by the CSC plan; otherwise category colour. */
+    fill?: 'dark' | 'light';
+    /** A room that access routes legitimately pass through, such as a suite. */
+    passage?: boolean;
     node?: string;
     destination?: string;
     polygon?: XY[];
@@ -88,6 +92,12 @@ export interface IndoorFloor {
     footprint?: XY[];
     spaces: IndoorSpace[];
     partitions?: XY[][];
+    /** Interior wall polylines drawn in white over the floor plate. */
+    walls?: XY[][];
+    /** Exterior wall polylines, left open at doors and other exits. */
+    outline?: XY[][];
+    /** Fill for the open floor plate (corridors and unlabelled areas). */
+    background?: string;
     staircases?: IndoorStaircase[];
     /** Legacy raster reference; the vector maps must not depend on an image. */
     image?: string;
@@ -121,13 +131,18 @@ export class IndoorRouter {
     readonly nodes: Map<string, RouterPoint>;
     readonly spaces: Map<string, RouterPoint>;
     readonly graph: Map<string, GraphEdge[]>;
+    /** Room nodes a route may cross: suites flagged `passage` and pedway links. */
+    private readonly passageNodes = new Set<string>();
 
     constructor(data: IndoorMapData) {
         this.data = data;
         this.nodes = new Map(data.nodes.map(node => [node.id, { ...node, ...this.toGeo(node) }] as const));
         this.spaces = new Map();
+        for (const node of data.nodes) if (node.amenity === 'pedway') this.passageNodes.add(node.id);
         for (const floor of data.floors) {
             floor.spaces.forEach((space, index) => {
+                const door = space.node ?? space.destination;
+                if (space.passage === true && door) this.passageNodes.add(door);
                 if (space.node || space.destination) return;
                 const box = space.labelBox;
                 const points = space.polygon;
@@ -230,6 +245,16 @@ export class IndoorRouter {
         return best;
     }
 
+    /** The traced room under a geographic point on `floorId`, if any. */
+    findSpaceAt(floorId: number, lat: number, lon: number): RouterPoint | null {
+        const { x, y } = this.toPlan({ floor: floorId, lat, lon });
+        const spaces = this.data.floors.find(f => f.id === floorId)?.spaces ?? [];
+        const index = spaces.findIndex(space => space.category !== 'Corridors' && space.polygon && inside([x, y], space.polygon));
+        if (index < 0) return null;
+        const space = spaces[index];
+        return this.nodes.get(space.node ?? space.destination ?? '') ?? this.spaces.get(`${floorId}:space:${index}`) ?? null;
+    }
+
     route(start: RouterEndpoint, end: RouterEndpoint): IndoorRoute | null {
         const first = this.locate(start), last = this.locate(end);
         if (!first || !last) return null;
@@ -257,6 +282,8 @@ export class IndoorRouter {
             open.delete(current);
             if (current === b) break;
             for (const edge of graph.get(current)!) {
+                // Rooms are destinations, never shortcuts between corridors.
+                if (edge.id !== b && nodes.get(edge.id)?.kind === 'room' && !this.passageNodes.has(edge.id)) continue;
                 const cost = costs.get(current)! + edge.cost;
                 if (cost >= (costs.get(edge.id) ?? Infinity)) continue;
                 costs.set(edge.id, cost); prev.set(edge.id, current); open.add(edge.id);
@@ -291,6 +318,8 @@ export class IndoorRouter {
         const crosses = (polygon: XY[]) => polygon.some((p, i) => intersects(a, b, p, polygon[(i + 1) % polygon.length]));
         if (!floor.footprint || !inside(a, floor.footprint) || !inside(b, floor.footprint) || crosses(floor.footprint)) return false;
         if ((floor.partitions ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p)))) return false;
+        if ((floor.walls ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p)))) return false;
+        if ((floor.outline ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p)))) return false;
         return !(floor.spaces ?? []).some(space => space.polygon && space.category !== 'Corridors'
             && (inside(a, space.polygon) || inside(b, space.polygon) || crosses(space.polygon)));
     }

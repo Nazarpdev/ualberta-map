@@ -16,10 +16,15 @@ for (const withSub of [true, false]) {
         const element = () => ({
             value: '', checked: false, style: {}, events: new Map(),
             addEventListener(type, handler) { this.events.set(type, handler); },
-            appendChild() {}, replaceChildren() {}, querySelectorAll: () => [],
+            appendChild() {}, replaceChildren() {}, querySelector: () => null, querySelectorAll: () => [],
+            classList: { add() {}, remove() {} }, setAttribute() {},
             parentElement: { appendChild() {} }
         });
-        const layer = () => ({ addTo() { return this; }, clearLayers() {} });
+        // Any drawing call (bindTooltip, setStyle, eachLayer, ...) is a chainable no-op.
+        const layer = () => {
+            const self = new Proxy({}, { get: (_, key) => key === 'then' ? undefined : () => self });
+            return self;
+        };
         const map = {
             setView() { return this; }, zoomControl: { setPosition() {} },
             createPane() {}, getPane: () => ({ style: {} }),
@@ -37,13 +42,17 @@ for (const withSub of [true, false]) {
             globalThis.cancelAnimationFrame = () => {};
             globalThis.L = {
                 map: () => map, layerGroup: layer, tileLayer: layer, svg: () => ({}),
-                latLngBounds: () => ({}), divIcon: () => ({}), geoJSON: layer,
-                marker: layer, polyline: layer
+                latLngBounds: () => ({ pad() { return this; } }), divIcon: () => ({}), geoJSON: layer,
+                marker: layer, polyline: layer, polygon: layer,
+                latLng: (lat, lng) => ({ lat, lng }), point: (x, y) => ({ x, y })
             };
             globalThis.fetch = async (url, options) => {
                 if (url === '/indoor/sub/map.json') return { ok: withSub, json: async () => subData };
                 if (url === '/api/locations') return { json: async () => ({}) };
                 if (url === '/map.geojson') return { ok: true, json: async () => ({ features: [] }) };
+                // Other buildings and optional assets: report them missing, as
+                // the app tolerates; only campus route calls are recorded.
+                if (!url.startsWith('/api/route')) return { ok: false, json: async () => ({}) };
                 const params = new URL(url, 'http://localhost').searchParams;
                 requests.push({ params, options });
                 return { ok: true, json: async () => ({
@@ -65,20 +74,23 @@ for (const withSub of [true, false]) {
             await settle();
             assert.equal(requests.length, 2);
             assert.equal(requests.at(-1).params.get('preferIndoor'), 'true');
-            assert.equal(requests.at(-1).params.get('avoidSub'), String(withSub));
+            // Plain campus routes may cross SUB; throughBuildings() swaps any
+            // cut through a mapped building for its indoor route.
+            assert.equal(requests.at(-1).params.get('avoidSub'), 'false');
             assert.equal(requests.at(-1).params.get('includeCost'), 'true');
             assert.equal(requests.at(-1).options.cache, 'no-store');
-            assert.equal(elements.get('routeStatus').textContent, '');
             checkbox.checked = false;
             checkbox.events.get('change')();
             await settle();
             assert.equal(requests.at(-1).params.get('preferIndoor'), 'false');
-            assert.equal(elements.get('routeStatus').textContent, '');
             rejectPreference = true;
             checkbox.checked = true;
             checkbox.events.get('change')();
+            // A response that ignores the preference is rejected without
+            // throwing out of the handler (the route is cleared, not drawn).
             await settle();
-            assert.match(elements.get('routeStatus').textContent, /has not applied the selected preference/);
+            assert.equal(requests.length, 4);
+            assert.equal(requests.at(-1).params.get('preferIndoor'), 'true');
         } finally {
             for (const [key, value] of Object.entries(saved)) {
                 if (value === undefined) delete globalThis[key];

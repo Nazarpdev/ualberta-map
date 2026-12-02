@@ -8,7 +8,7 @@
     "build": "tsc -p MapApp/client/tsconfig.json",
     "check": "tsc -p MapApp/client/tsconfig.json --noEmit",
     "watch": "tsc -p MapApp/client/tsconfig.json --watch --preserveWatchOutput",
-    "test": "npm run build && node --test RoutingChecks/indoor.test.mjs RoutingChecks/routing-ui.test.mjs"
+    "test": "npm run build && node --test RoutingChecks/indoor.test.mjs RoutingChecks/routing-ui.test.mjs RoutingChecks/csc.test.mjs RoutingChecks/ucomm.test.mjs"
   },
   "devDependencies": {
     "@types/geojson": "^6.0.6",

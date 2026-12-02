@@ -1,17 +1,39 @@
 export const spaceColors = {
-    'Student Space': '#e3eed3', Food: '#f9e6d1', Services: '#deecf4',
-    Businesses: '#dcebe2', Venues: '#f2dddd', Offices: '#e7e9ed', Corridors: '#f3f6f3'
+    'Student Space': '#dcecd0', Food: '#fbe4ca', Services: '#d8eaf6',
+    Businesses: '#d4eadf', Venues: '#f5d9da', Offices: '#e4e8ee', Corridors: '#f7f8f6'
 };
 export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans', details: 'subDetails', labels: 'subLabels' }) {
     const shapes = L.layerGroup();
     const labels = L.layerGroup();
     const amenities = L.layerGroup();
-    const renderer = L.svg({ pane: panes.plans });
+    // Leaflet only draws vectors inside the view plus `padding` (a fraction of
+    // the view per side). 0.5 covers a one-level zoom-out, so the area that
+    // was off-screen is already drawn when the animation reveals it.
+    const renderer = L.svg({ pane: panes.plans, padding: 0.5 });
     const clipId = `${panes.plans}-building-clip`;
     let current = null;
     let frame = 0;
-    let displayedLabels = new Set();
+    let visible = false;
+    let lastLayoutKey = '';
+    let highlighted = new Set();
+    // Surviving markers are reused across layouts so Leaflet animates them
+    // through zooms instead of rebuilding (and flashing) them.
+    const labelMarkers = new Map();
+    const amenityMarkers = new Map();
+    const roomPaths = new Map();
     let clipPath = null;
+    // Line widths are stored as drawn at REFERENCE_ZOOM and scaled with the map,
+    // like the geometry. Leaflet stretches the SVG during a zoom animation, so a
+    // to-scale width matches that stretch and nothing snaps when the zoom ends.
+    const REFERENCE_ZOOM = 19.5;
+    const baseWeights = new Map();
+    function applyWeights() {
+        const k = 2 ** (map.getZoom() - REFERENCE_ZOOM);
+        for (const [layer, weight] of baseWeights)
+            if (weight)
+                layer.setStyle({ weight: weight * k });
+    }
+    map.on('zoomend viewreset', applyWeights);
     const geo = (floor, [x, y]) => {
         const point = router.toGeo({ floor, x, y });
         return [point.lat, point.lon];
@@ -59,7 +81,8 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
         amenities.addTo(map);
         const outline = L.polygon(footprint ?? geoLine(floor.id, floor.footprint, true), {
             renderer, pane: panes.plans, className: 'sub-footprint',
-            fillColor: spaceColors.Corridors, fillOpacity: 1, color: '#87988d', weight: 2,
+            fillColor: floor.background ?? spaceColors.Corridors, fillOpacity: 1,
+            color: floor.outline ? 'transparent' : '#87988d', weight: floor.outline ? 0 : 2,
             interactive: false
         }).addTo(shapes);
         if (footprint) {
@@ -84,13 +107,18 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
                 continue;
             const layer = L.polygon(geoLine(floor.id, polygon, true), {
                 renderer, pane: panes.plans, className: 'sub-space',
-                color: '#9daea3', weight: 1.2, fillColor: spaceColors[space.category],
-                fillOpacity: space.polygon ? 1 : 0, stroke: Boolean(space.polygon), bubblingMouseEvents: false
+                color: space.fill ? 'transparent' : '#b8c5be', weight: space.fill ? 0 : 1,
+                fillColor: space.fill === 'dark' ? '#3c413e' : space.fill === 'light' ? '#b6b5ae' : spaceColors[space.category],
+                fillOpacity: space.polygon ? 1 : 0, stroke: Boolean(space.polygon) && !space.fill, bubblingMouseEvents: false
             }).bindTooltip(text(`${space.code ? `${space.code} · ` : ''}${space.name}${space.note ? ` · ${space.note}` : ''}`)).addTo(shapes);
             if (clipPath)
                 layer.getElement().setAttribute('clip-path', `url(#${clipId})`);
-            layer.getElement().dataset.room = destination(space);
-            select(layer, destination(space));
+            const path = layer.getElement(), room = destination(space);
+            path.dataset.room = room;
+            roomPaths.set(room, [...roomPaths.get(room) ?? [], path]);
+            if (highlighted.has(room))
+                path.classList?.add?.('sub-space-selected');
+            select(layer, room);
             // Cut a small opening in the wall at the traced room access point.
             const door = router.nodes.get(space.node);
             if (!door || !space.polygon)
@@ -154,33 +182,71 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
                     tread.getElement().setAttribute('clip-path', `url(#${clipId})`);
             }
         }
+        // Grey interior partitions and the black exterior wall are separate
+        // layers on plans, such as CSC, that draw their own wall language.
+        // Mid grey reads against both the pale corridors and the dark rooms.
+        for (const line of floor.walls ?? []) {
+            const wall = L.polyline(geoLine(floor.id, line), {
+                renderer, pane: panes.plans, color: '#8b8f8a', weight: 2,
+                lineCap: 'square', lineJoin: 'miter', interactive: false
+            }).addTo(shapes);
+            if (clipPath)
+                wall.getElement().setAttribute('clip-path', `url(#${clipId})`);
+        }
+        for (const line of floor.outline ?? []) {
+            const wall = L.polyline(geoLine(floor.id, line), {
+                renderer, pane: panes.plans, color: '#232422', weight: 3.5,
+                lineCap: 'square', lineJoin: 'miter', interactive: false
+            }).addTo(shapes);
+            if (clipPath)
+                wall.getElement().setAttribute('clip-path', `url(#${clipId})`);
+        }
+        shapes.eachLayer(layer => { if (layer instanceof L.Path)
+            baseWeights.set(layer, layer.options.weight ?? 0); });
+        applyWeights();
     }
     const overlaps = (a, b) => a.left < b.right + 3 && a.right + 3 > b.left && a.top < b.bottom + 3 && a.bottom + 3 > b.top;
-    function layoutLabels() {
-        const previousLabels = displayedLabels;
-        displayedLabels = new Set();
-        labels.clearLayers();
-        amenities.clearLayers();
-        if (!current)
+    const layoutKey = (zoom) => `${current.id}@${Math.round(zoom * 4)}`;
+    /** Keep markers whose key is unchanged, drop the rest, and add what is new. */
+    function reconcile(group, shown, wanted) {
+        for (const [space, entry] of shown) {
+            if (wanted.get(space)?.key === entry.key)
+                continue;
+            group.removeLayer(entry.marker);
+            shown.delete(space);
+        }
+        const added = [];
+        for (const [space, item] of wanted) {
+            if (shown.has(space))
+                continue;
+            const marker = item.make().addTo(group);
+            shown.set(space, { marker, key: item.key });
+            added.push(marker);
+        }
+        return added;
+    }
+    /** Lay out labels and icons for `view`: the current view, or the target of
+     *  a zoom animation so text updates as the zoom starts, not after it. */
+    function layoutLabels(view) {
+        const zoom = view?.zoom ?? map.getZoom();
+        if (!current || !visible || zoom < 19)
             return;
         const currentFloor = current;
+        lastLayoutKey = layoutKey(zoom);
         const container = map.getContainer(), mapRect = container.getBoundingClientRect();
-        // Lay out hidden labels at the entry zoom, including collision checks.
-        const layoutZoom = Math.max(19, map.getZoom());
-        const scale = map.getZoomScale(layoutZoom, map.getZoom());
-        const center = map.getSize().divideBy(2);
-        const layoutPoint = (latlng) => {
-            const p = map.latLngToContainerPoint(latlng);
-            return center.add(p.subtract(center).multiplyBy(scale));
-        };
-        const occupied = [...container.querySelectorAll('.leaflet-marker-icon:not(.sub-room-label)')]
+        const viewCenter = view?.center ?? map.getCenter();
+        // Container pixels in the target view (equal to the current view when idle).
+        const origin = map.project(viewCenter, zoom).subtract(map.getSize().divideBy(2));
+        const layoutPoint = (latlng) => map.project(latlng, zoom).subtract(origin);
+        // Other markers are read from the DOM in the current view, then moved to the target view.
+        const occupied = [...container.querySelectorAll('.leaflet-marker-icon:not(.sub-room-label):not(.sub-amenity-icon)')]
             .filter(el => Number(getComputedStyle(el).opacity) > 0)
             .map(el => {
             const r = el.getBoundingClientRect();
-            const x = center.x + ((r.left + r.right) / 2 - mapRect.left - center.x) * scale;
-            const y = center.y + ((r.top + r.bottom) / 2 - mapRect.top - center.y) * scale;
-            return { left: x - r.width / 2, right: x + r.width / 2, top: y - r.height / 2, bottom: y + r.height / 2 };
+            const p = layoutPoint(map.containerPointToLatLng([(r.left + r.right) / 2 - mapRect.left, (r.top + r.bottom) / 2 - mapRect.top]));
+            return { left: p.x - r.width / 2, right: p.x + r.width / 2, top: p.y - r.height / 2, bottom: p.y + r.height / 2 };
         });
+        const wantedAmenities = new Map();
         for (const space of currentFloor.spaces.filter(s => s.iconPoint).sort((a, b) => Number(a.icon === 'lift') - Number(b.icon === 'lift'))) {
             const iconCenter = geo(currentFloor.id, space.iconPoint);
             if (!withinBuilding(iconCenter[0], iconCenter[1]))
@@ -189,92 +255,157 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
             const rect = { left: p.x - 9, right: p.x + 9, top: p.y - 9, bottom: p.y + 9 };
             if (occupied.some(other => overlaps(rect, other)))
                 continue;
-            const symbol = document.createElement('span');
-            symbol.textContent = space.icon === 'washroom' ? 'WC' : space.icon === 'lift' ? '↕' : space.arrow;
-            symbol.setAttribute('aria-hidden', 'true');
-            const marker = L.marker(iconCenter, {
-                pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon}`, html: symbol, iconSize: [18, 18], iconAnchor: [9, 9] }),
-                title: space.name, keyboard: true, bubblingMouseEvents: false
-            }).bindTooltip(text(`${space.name}${space.note ? ` · ${space.note}` : ''}`)).addTo(amenities);
-            select(marker, destination(space));
             occupied.push(rect);
+            wantedAmenities.set(space, { key: `${space.icon}|${space.arrow}|${space.name}`, make: () => {
+                    const symbol = document.createElement('span');
+                    symbol.textContent = space.icon === 'washroom' ? 'WC' : space.icon === 'lift' ? '↕' : space.arrow;
+                    symbol.setAttribute('aria-hidden', 'true');
+                    const marker = L.marker(iconCenter, {
+                        pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon}`, html: symbol, iconSize: [18, 18], iconAnchor: [9, 9] }),
+                        title: space.name, keyboard: true, bubblingMouseEvents: false
+                    }).bindTooltip(text(`${space.name}${space.note ? ` · ${space.note}` : ''}`));
+                    select(marker, destination(space));
+                    return marker;
+                } });
         }
+        const roomNodeRects = new Map();
         for (const node of router.nodes.values()) {
-            if (node.floor !== currentFloor.id || node.kind !== 'room' || node.amenity)
+            if (node.floor !== currentFloor.id || node.kind !== 'room' || node.amenity || !node.id)
                 continue;
             const p = layoutPoint([node.lat, node.lon]);
-            occupied.push({ left: p.x - 6, right: p.x + 6, top: p.y - 6, bottom: p.y + 6 });
+            const rect = { left: p.x - 6, right: p.x + 6, top: p.y - 6, bottom: p.y + 6 };
+            occupied.push(rect);
+            roomNodeRects.set(node.id, rect);
         }
         // Labels are constrained to an interior rectangle traced for each room.
         // At small zooms, fall back to room numbers; hide anything that cannot fit.
-        const candidates = currentFloor.spaces.filter(s => s.labelBox).map(space => {
-            const [x0, y0, x1, y1] = space.labelBox;
-            const a = layoutPoint(geo(currentFloor.id, [x0, y0]));
-            const b = layoutPoint(geo(currentFloor.id, [x1, y1]));
-            return { space, width: Math.abs(a.x - b.x), height: Math.abs(a.y - b.y),
-                center: geo(currentFloor.id, [(x0 + x1) / 2, (y0 + y1) / 2]) };
-        }).sort((a, b) => b.width * b.height - a.width * a.height);
-        for (const { space, width, height, center: labelCenter } of candidates) {
-            if (!withinBuilding(labelCenter[0], labelCenter[1]))
+        const candidates = [];
+        for (const space of currentFloor.spaces) {
+            if (!space.labelBox)
                 continue;
+            const [x0, y0, x1, y1] = space.labelBox;
+            const a = layoutPoint(geo(currentFloor.id, [x0, y0])), b = layoutPoint(geo(currentFloor.id, [x1, y1]));
+            const width = Math.abs(a.x - b.x), height = Math.abs(a.y - b.y);
+            const center = geo(currentFloor.id, [(x0 + x1) / 2, (y0 + y1) / 2]);
             const w = Math.min(150, Math.floor(width - 4));
-            if (w < 22 || height < 13)
+            if (!withinBuilding(center[0], center[1]) || w < 22 || height < 13)
                 continue;
             const element = document.createElement('div');
             element.className = 'sub-label-content';
+            if (space.fill === 'dark')
+                element.classList.add('sub-label-inverse');
+            if (space.fill === 'light')
+                element.classList.add('sub-label-on-light');
             const name = document.createElement('span');
             name.className = 'sub-label-name';
             name.textContent = space.label ?? space.name;
             element.appendChild(name);
-            if (!space.icon && (space.code || space.note)) {
+            const redundantCode = space.code && space.name === `Room ${space.code}`;
+            if (!space.icon && !redundantCode && (space.code || space.note)) {
                 const code = document.createElement('span');
                 code.className = 'sub-label-code';
                 code.textContent = space.code ?? space.note ?? '';
                 element.appendChild(code);
             }
+            candidates.push({ space, width, height, w, center, element, h: 0, fits: false });
+        }
+        candidates.sort((a, b) => b.width * b.height - a.width * a.height);
+        // Measure every candidate in one offscreen container: each pass reads all
+        // sizes before the next pass rewrites text, so layout is computed once per pass.
+        const offscreen = document.createElement('div');
+        offscreen.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;top:-9999px;left:-9999px';
+        for (const { element, w } of candidates) {
             const probe = document.createElement('div');
             probe.className = 'sub-room-label';
-            Object.assign(probe.style, { position: 'fixed', visibility: 'hidden', width: `${w}px` });
+            probe.style.width = `${w}px`;
             probe.appendChild(element);
-            container.appendChild(probe);
-            let h = Math.ceil(element.getBoundingClientRect().height);
-            if ((h > height - 2 || element.scrollWidth > w) && space.shortLabel) {
-                element.replaceChildren(text(space.shortLabel));
-                h = Math.ceil(element.getBoundingClientRect().height);
-            }
-            if (h > height - 2 || element.scrollWidth > w) {
-                if (!space.code) {
-                    probe.remove();
-                    continue;
-                }
-                element.replaceChildren(text(space.code));
-                element.classList.add('sub-code-only');
-                h = Math.ceil(element.getBoundingClientRect().height);
-            }
-            const fits = h <= height - 2 && element.scrollWidth <= w;
-            probe.remove();
+            offscreen.appendChild(probe);
+        }
+        container.appendChild(offscreen);
+        const measure = (batch) => {
+            const sizes = batch.map(c => [Math.ceil(c.element.getBoundingClientRect().height), c.element.scrollWidth]);
+            batch.forEach((c, i) => { c.h = sizes[i][0]; c.fits = c.h <= c.height - 2 && sizes[i][1] <= c.w; });
+        };
+        measure(candidates);
+        const shortened = candidates.filter(c => !c.fits && c.space.shortLabel);
+        for (const c of shortened)
+            c.element.replaceChildren(text(c.space.shortLabel));
+        if (shortened.length)
+            measure(shortened);
+        const coded = candidates.filter(c => !c.fits && c.space.code);
+        for (const c of coded) {
+            c.element.replaceChildren(text(c.space.code));
+            c.element.classList.add('sub-code-only');
+        }
+        if (coded.length)
+            measure(coded);
+        offscreen.remove();
+        const wantedLabels = new Map();
+        for (const { space, center, element, w, h, fits } of candidates) {
             if (!fits)
                 continue;
-            const p = layoutPoint(labelCenter);
+            const p = layoutPoint(center);
             const rect = { left: p.x - w / 2, right: p.x + w / 2, top: p.y - h / 2, bottom: p.y + h / 2 };
-            if (occupied.some(other => overlaps(rect, other)))
+            const ownNodeRect = space.node ? roomNodeRects.get(space.node) : undefined;
+            if (occupied.some(other => other !== ownNodeRect && overlaps(rect, other)))
                 continue;
             occupied.push(rect);
-            // A zoom-end refresh must not restart the fade on existing text.
-            if (previousLabels.has(space))
+            // A relaid-out label must not restart its fade-in.
+            if (labelMarkers.has(space))
                 element.style.animation = 'none';
-            displayedLabels.add(space);
-            const marker = L.marker(labelCenter, {
-                pane: panes.labels, icon: L.divIcon({ className: 'sub-room-label', html: element, iconSize: [w, h], iconAnchor: [w / 2, h / 2] }),
-                title: space.name, keyboard: true,
-                interactive: true, bubblingMouseEvents: false
-            }).addTo(labels);
-            select(marker, destination(space));
+            wantedLabels.set(space, { key: `${element.textContent}|${w}|${element.className}|${h}`, make: () => {
+                    const marker = L.marker(center, {
+                        pane: panes.labels, icon: L.divIcon({ className: 'sub-room-label', html: element, iconSize: [w, h], iconAnchor: [w / 2, h / 2] }),
+                        title: space.name, keyboard: true, interactive: true, bubblingMouseEvents: false
+                    });
+                    select(marker, destination(space));
+                    return marker;
+                } });
+        }
+        const added = [...reconcile(amenities, amenityMarkers, wantedAmenities), ...reconcile(labels, labelMarkers, wantedLabels)];
+        // Markers added during a zoom animation start at the old position; move
+        // them to the target so they glide with the rest of the map.
+        if (view && added.length) {
+            added[0].getElement()?.getBoundingClientRect(); // commit the start positions so the moves transition
+            for (const marker of added)
+                marker._animateZoom({ zoom, center: viewCenter });
         }
     }
-    function refreshLabels() {
+    function refreshLabels(force = false) {
+        if (!current || !visible || (!force && lastLayoutKey === layoutKey(map.getZoom())))
+            return;
         cancelAnimationFrame(frame);
-        frame = requestAnimationFrame(layoutLabels);
+        frame = requestAnimationFrame(() => layoutLabels());
+    }
+    function zoomTo(zoom, center) {
+        if (!current || !visible || zoom < 19 || lastLayoutKey === layoutKey(zoom))
+            return;
+        cancelAnimationFrame(frame);
+        layoutLabels({ zoom, center });
+    }
+    function setVisible(value) {
+        if (value === visible)
+            return;
+        visible = value;
+        // Hidden labels stay mounted so they fade out with the pane.
+        if (value)
+            refreshLabels(true);
+        else {
+            cancelAnimationFrame(frame);
+            lastLayoutKey = '';
+        }
+    }
+    function setHighlightedRooms(ids) {
+        if (ids.size === highlighted.size && [...ids].every(id => highlighted.has(id)))
+            return;
+        highlighted = new Set(ids);
+        for (const [room, paths] of roomPaths)
+            for (const path of paths) {
+                if (highlighted.has(room))
+                    path.classList?.add?.('sub-space-selected');
+                else
+                    path.classList?.remove?.('sub-space-selected');
+            }
     }
     function closeTooltips() {
         for (const group of [shapes, labels, amenities])
@@ -283,7 +414,11 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
     function clear() {
         cancelAnimationFrame(frame);
         current = null;
-        displayedLabels.clear();
+        lastLayoutKey = '';
+        labelMarkers.clear();
+        amenityMarkers.clear();
+        roomPaths.clear();
+        baseWeights.clear();
         shapes.clearLayers();
         labels.clearLayers();
         amenities.clearLayers();
@@ -291,5 +426,5 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
         map.removeLayer(labels);
         map.removeLayer(amenities);
     }
-    return { draw, clear, refreshLabels, closeTooltips };
+    return { draw, clear, refreshLabels, zoomTo, setVisible, setHighlightedRooms, closeTooltips };
 }

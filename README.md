@@ -7,7 +7,7 @@ A simple map for finding buildings, rooms, and routes around the University of A
 - Search for campus locations
 - Plan outdoor and indoor routes
 - View entrances and staircases
-- Explore the Students' Union Building by floor
+- Explore the Students' Union Building by floor, plus Level 1 of the Computing Science Centre and University Commons
 
 ## Development
 

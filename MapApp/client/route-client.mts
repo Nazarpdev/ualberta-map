@@ -12,12 +12,13 @@ export type CampusEndpoint = GeoPoint & { name?: string };
 export async function requestCampusRoute(
     start: CampusEndpoint,
     end: CampusEndpoint,
-    { preferIndoor = false, avoidSub = false }: { preferIndoor?: boolean; avoidSub?: boolean } = {}
+    { preferIndoor = false, avoidSub = false, avoidBuildings }: { preferIndoor?: boolean; avoidSub?: boolean; avoidBuildings?: string[] } = {}
 ): Promise<CampusRoute> {
     const params = new URLSearchParams({
         slat: String(start.lat), slon: String(start.lon), elat: String(end.lat), elon: String(end.lon),
         preferIndoor: String(preferIndoor), avoidSub: String(avoidSub), includeCost: 'true'
     });
+    if (avoidBuildings?.length) params.set('avoidBuildings', avoidBuildings.join(','));
     if (start.name) params.set('startName', start.name);
     if (end.name) params.set('endName', end.name);
     const response = await fetch(`/api/route?${params}`, { cache: 'no-store' });

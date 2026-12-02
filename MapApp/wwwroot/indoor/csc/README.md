@@ -1,43 +1,58 @@
 # CSC indoor map
 
-Level 1 of the Computing Science Centre is a **hand-traced vector map** based
-on the user-supplied CSC Level 1 wayfinding plan. `map.json` holds room
-polygons, room-interior label areas, the building outline and the connected
-corridor/room/stair routing graph. There are no raster floor images or
-baked-in symbols. The tracing and its alignment to the campus footprint are
-schematic: the source image is stretched relative to the OSM footprint, so
-rooms were fitted inside the mapped walls rather than traced literally.
+Level 1 of the Computing Science Centre is a vector map traced from the
+Level 1 wayfinding sign. `map.json` holds room polygons, room-interior label
+areas, interior walls, the exterior outline and the connected
+corridor/room/stair routing graph. No raster images are used at runtime.
 
-Only Level 1 is mapped, so there is no floor switcher; the plan appears when
+Only Level 1 is mapped, so there is no floor switcher. The plan appears when
 zoomed to level 19+ over CSC. Clicking a room, room label or amenity badge
-selects it; clicking an open indoor area places a pin on Level 1 and connects
+selects it. Clicking an open indoor area places a pin on Level 1 and connects
 it to a corridor without crossing room walls.
 
-Routes combine with campus legs through the three mapped entrances (west,
-south and north), each tied to the OSM door node and its walkway. The east
-"Access to basement lecture theatres" stair and the "Athabasca Hall Access"
-exit are routable destinations that stop at CSC's end; the interiors beyond
-them (basement theatres, Athabasca Hall) are not mapped here.
+## How it was traced (November 2026 retrace)
+
+1. The sign photo was rectified with a homography fitted to the four long
+   exterior walls and mapped onto the matching OSM edges in metres. This
+   removes the camera's keystone distortion.
+2. Every partition and exterior wall was measured on the rectified image with
+   intensity scans, not by eye.
+3. Sign metres are mapped onto OSM metres with per-axis piecewise-linear
+   anchors at features both sources share (`tools/csc-trace.py`). Rooms keep
+   their proportions. The sign's north half is about 0.85 m short, and its
+   north vestibule is drawn narrower than OSM's.
+4. The rectified sign, the plan and the OSM footprint were overlaid in QGIS to
+   check the fit.
+
+Where the sign and OSM disagree:
+
+| Place | Choice |
+|---|---|
+| Most of the exterior | Follows OSM |
+| North entrance | Door wall follows the sign. The sign shows a covered outdoor alcove that OSM includes in the footprint, so it stays plain OSM grey. |
+| South plaza / SE lobby | Same reason: the vestibule and lobby walls follow the sign, and OSM's south bulge is the canopy. |
+| East block beside 1-25/1-29 | No rooms on the sign, so it's left as building grey. |
+| 1-49 west wall | The sign insets it 2.4 m, but OSM is straight, so 1-49 stretches to OSM. |
+| Doors | Gaps are drawn where the sign has them. Entrance nodes carry the OSM door node in `campus`. The south and west doors are within 0.6 m of OSM; the north door is about 1 m west of OSM's. |
+
+Routes join campus legs through the three entrances (west, south and north).
+The "Access to basement lecture theatres" stair and the "Athabasca Hall
+Access" opening are routable destinations that stop at CSC's edge. Room 1-49
+opens off the corridor notch at the south-east corner of 1-53.
 
 ## Data and implementation
 
-`tools/build-csc.py` is the editable source for the coordinate frame,
-corridor vertices, room access points and entrances. `tools/csc-spaces.json`
-contains the hand-traced room/space outlines and their label areas. Plan
-conventions match `tools/build-sub.py` (x grows south, y grows west), but the
-geographic fit is a plain linear crop/bounds mapping with no surveyed
-registration control points.
+- `tools/csc-trace.py`: sign measurements and the sign→OSM mapping. It writes
+  `tools/csc-spaces.json`.
+- `tools/csc-spaces.json`: the drawing, in an SVG frame that is the OSM
+  bounding box at 10 units per metre (like UComm).
+- `tools/build-csc.py`: the routing graph (same frame). It writes `map.json`.
 
-`indoor-building.mjs` is the shared plan-display and routing implementation
-behind SUB (`sub-map.mjs`) and CSC (`csc-map.mjs`); `sub-plan.mjs` draws both
-buildings' SVG layers in separate panes. Cross-building routes (CSC to SUB,
-or either building to an outdoor point) are assembled in `map.js`, which joins
-each indoor leg to the campus API through its cheapest entrance. These served
-modules are compiled from the TypeScript sources in `MapApp/client/`
-(`npm run build`).
+The pre-retrace version is kept in `backups/csc-overlay-2026-11-19/`
+(git-ignored).
 
-To regenerate map data (standard Python only; no Python dependency at runtime):
-
-```powershell
-python tools/build-csc.py
+```sh
+python3 tools/csc-trace.py      # only after changing measurements/anchors
+python3 tools/build-csc.py
+python3 tools/plan-overlay.py csc /tmp/csc.png
 ```

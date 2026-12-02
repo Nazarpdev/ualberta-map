@@ -82,6 +82,27 @@ if (args.Length > 0)
                 new NetTopologySuite.Geometries.Coordinate(pair.Second[1], pair.Second[0])
             ]).Relate(building, "T********"))), "Campus leg cannot shortcut through SUB before the indoor handoff");
     }
+    Check(!locations.ContainsKey("Pedway") && !locations.ContainsKey("114 Street NW")
+        && locations.ContainsKey("Students' Union Building"), "Locations list buildings and entrances, not roads or pedways");
+    foreach (var name in new[] { "PAW Centre", "Lister Centre", "Education Gym", "Herbert T. Coutts Education Library", "University LRT West Entrance" })
+    {
+        var target = locations[name];
+        var unDoored = campus.GetRoute(cab[0], cab[1], target[0], target[1], "Central Academic Building", name);
+        Check(unDoored.Count > 1, $"Un-doored building {name} gets a nearest-walkway entrance");
+    }
+    var listerPinToCab = campus.GetRoute(53.521806, -113.530821, 53.526598, -113.524743);
+    Check(listerPinToCab.Count > 2 && At(listerPinToCab[0], 53.521806, -113.530821)
+        && At(listerPinToCab[^1], 53.526598, -113.524743),
+        "Unnamed coordinate click inside un-doored Lister Centre routes to CAB");
+    var csc = campusFeatures.Single(f => f.Attributes.Exists("name")
+        && f.Attributes["name"]?.ToString() == "Computing Science Centre").Geometry;
+    double[] cscNorth = [53.526996, -113.526963], cscSouth = [53.526607, -113.526899];
+    var cscLeg = campus.GetRoute(cscNorth[0], cscNorth[1], cscSouth[0], cscSouth[1], avoidBuildings: "Computing Science Centre");
+    Check(cscLeg.Count > 0 && At(cscLeg[^1], cscSouth[0], cscSouth[1]), "Campus leg reaches the CSC door while avoiding it");
+    Check(cscLeg.Zip(cscLeg.Skip(1)).All(pair => !new NetTopologySuite.Geometries.LineString([
+        new NetTopologySuite.Geometries.Coordinate(pair.First[1], pair.First[0]),
+        new NetTopologySuite.Geometries.Coordinate(pair.Second[1], pair.Second[0])
+    ]).Relate(csc, "T********")), "avoidBuildings keeps the campus leg out of the CSC footprint");
     // CAB–SAB's pedway uses man_made=bridge rather than bridge=yes. Its
     // boundary nodes must be available directly, without visiting the west doors.
     var cabToSab = campus.GetRoute(53.52641, -113.52477, 53.52602, -113.52455);

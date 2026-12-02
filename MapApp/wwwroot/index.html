@@ -1,94 +1,187 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>UAlberta Map</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%231b5e43'/%3E%3Cpath d='M16 7c-3.9 0-7 3.1-7 7 0 5.2 7 11.5 7 11.5S23 19.2 23 14c0-3.9-3.1-7-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z' fill='%23fff'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" />
     <style>
-        * { box-sizing: border-box; }
-        body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #25352e; }
-        #map { height: 100vh; height: 100dvh; }
-        .route-panel { position: absolute; top: 20px; left: 20px; z-index: 1000; width: 320px; max-width: calc(100% - 40px); padding: 20px; background: #fff; border: 1px solid #e4e9e5; border-radius: 16px; box-shadow: 0 4px 24px #20382b14; }
-        .base-tiles { filter: saturate(.25) contrast(.9) brightness(1.06); }
-        .ac-wrapper { position: relative; margin-bottom: 14px; }
-        label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: #5e6e64; }
-        input { width: 100%; padding: 11px 12px; border: 1px solid #dfe5e1; border-radius: 9px; background: #f8faf8; font: inherit; font-size: 14px; color: inherit; outline: none; }
-        input::placeholder { color: #8a968e; }
-        input:focus { border-color: #438369; background: #fff; box-shadow: 0 0 0 3px #43836918; }
-        #routeBtn { width: 100%; padding: 11px 16px; border: 0; border-radius: 9px; background: #236348; color: #fff; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
-        #routeBtn:hover { background: #194f38; }
-        #routeBtn:focus-visible { outline: 3px solid #83bca1; outline-offset: 3px; }
-        .ac-list {
-            position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 2000;
-            background: white; border: 1px solid #e4e9e5; border-radius: 10px; padding: 4px;
-            max-height: 200px; overflow-y: auto; box-shadow: 0 8px 24px #20382b1a;
+        :root {
+            --green: #1b5e43; --green-dark: #144a35; --route: #1b6b4b; --coral: #d9483b; --gold: #c99a2e;
+            --ink: #25352e; --muted: #667569; --line: #e3e7e1; --wash: #f3f1ea; --glass: rgba(255, 255, 255, .93);
+            --shadow: 0 6px 28px #20382b24; --ring: #83bca1;
         }
-        .ac-item { padding: 10px; border-radius: 6px; font-size: 13px; line-height: 1.4; cursor: pointer; }
-        .ac-item:hover, .ac-item.ac-active { background: #edf4ef; color: #236348; }
-        .leaflet-bar { border: 1px solid #e4e9e5 !important; border-radius: 10px; overflow: hidden; box-shadow: 0 2px 12px #20382b14; }
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); }
+        #map { height: 100vh; height: 100dvh; }
+        .leaflet-gl-layer { pointer-events: none; }
+        [hidden] { display: none !important; }
+        .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+        button { font: inherit; }
+        button:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+
+        /* Frosted glass cards */
+        .route-panel, .sub-panel, .floor-badge { background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--line); box-shadow: var(--shadow); }
+        .route-panel { position: absolute; top: 20px; left: 20px; z-index: 1000; width: 340px; max-width: calc(100% - 40px); max-height: calc(100dvh - 40px); overflow-y: auto; padding: 16px; border-radius: 18px; }
+        .panel-head { display: flex; align-items: center; gap: 8px; }
+        .panel-head h1 { flex: 1; margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.01em; color: var(--green); }
+        .jump { display: flex; gap: 4px; }
+        .jump button { padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--wash); color: var(--green); font-size: 11px; font-weight: 700; letter-spacing: .04em; cursor: pointer; transition: background .15s, color .15s; }
+        .jump button:hover { background: var(--green); color: #fff; }
+        .panel-toggle { display: none; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 50%; background: var(--wash); color: var(--green); cursor: pointer; }
+        .panel-toggle svg { width: 16px; height: 16px; transition: transform .2s ease; }
+        .route-panel.collapsed .panel-toggle svg { transform: rotate(180deg); }
+        .panel-body { margin-top: 14px; }
+        .route-panel.collapsed .panel-body { display: none; }
+
+        /* Inputs */
+        .fields { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; }
+        .field { display: flex; align-items: center; gap: 10px; }
+        .field + .field { margin-top: 8px; }
+        .dot { flex-shrink: 0; width: 12px; height: 12px; border-radius: 50%; }
+        .dot-start { border: 3px solid var(--route); background: #fff; }
+        .dot-end { background: var(--coral); box-shadow: 0 0 0 3px #d9483b26; }
+        .ac-wrapper { position: relative; flex: 1; min-width: 0; }
+        input[type="text"], input:not([type]) { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #f8f9f6; font: inherit; font-size: 14px; color: inherit; outline: none; transition: border-color .15s, box-shadow .15s, background .15s; }
+        input::placeholder { color: #8a968e; }
+        input:focus { border-color: var(--route); background: #fff; box-shadow: 0 0 0 3px #1b6b4b1f; }
+        .icon-btn { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: #fff; color: var(--green); cursor: pointer; transition: background .15s, transform .2s; }
+        .icon-btn:hover { background: var(--wash); transform: rotate(180deg); }
+        .icon-btn svg { width: 16px; height: 16px; }
+        .ac-list { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 2000; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 4px; max-height: 200px; overflow-y: auto; box-shadow: 0 8px 24px #20382b1f; }
+        .ac-item { padding: 9px 10px; border-radius: 8px; font-size: 13px; line-height: 1.4; cursor: pointer; }
+        .ac-item:hover, .ac-item.ac-active { background: #edf4ef; color: var(--green); }
+
+        /* Actions and chips */
+        .actions { display: flex; gap: 8px; margin-top: 12px; }
+        #routeBtn { flex: 1; padding: 11px 16px; border: 0; border-radius: 10px; background: var(--green); color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s, transform .1s; }
+        #routeBtn:hover { background: var(--green-dark); }
+        #routeBtn:active { transform: scale(.98); }
+        #clearBtn { padding: 11px 14px; border: 1px solid var(--line); border-radius: 10px; background: #fff; color: var(--muted); font-size: 13px; cursor: pointer; }
+        #clearBtn:hover { background: var(--wash); color: var(--ink); }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+        .chip { position: relative; display: inline-flex; align-items: center; padding: 5px 11px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+        .chip input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+        .chip:has(input:checked) { background: #e6f1eb; border-color: #a9cbb8; color: var(--green); }
+        .chip:has(input:focus-visible) { outline: 3px solid var(--ring); outline-offset: 2px; }
+        .route-status { margin: 12px 0 0; padding: 8px 10px; border-radius: 10px; background: var(--wash); font-size: 12px; color: var(--muted); animation: fade-in .2s ease; }
+        .route-status.is-error { background: #fbeceb; color: #a73529; }
+
+        /* Route summary and steps */
+        #routeSteps { display: grid; gap: 6px; margin-top: 12px; }
+        #routeSteps:empty { display: none; }
+        .route-summary { padding: 10px 12px; border-radius: 10px; background: #e6f1eb; color: var(--green); font-size: 14px; font-weight: 700; }
+        .route-step, .route-return { border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; background: var(--wash); color: #4d5f54; font-size: 12px; text-align: left; cursor: pointer; transition: background .15s, border-color .15s; }
+        .route-step:hover, .route-return:hover { background: #e9ede7; }
+        .route-step.is-next { background: #fff; border-color: var(--route); color: var(--green); font-weight: 600; box-shadow: 0 0 0 3px #1b6b4b1a; }
+        .route-return { justify-self: start; padding: 5px 11px; border-radius: 999px; background: #fff; border-color: var(--line); color: var(--green); font-weight: 600; }
+
+        /* Leaflet chrome */
+        .leaflet-bar { border: 1px solid var(--line) !important; border-radius: 12px; overflow: hidden; box-shadow: var(--shadow); }
         .leaflet-bar a { color: #435b4d; }
-        .entrance-toggle { display: flex; align-items: center; justify-content: space-between; margin: 14px 0 0; min-height: 28px; font-size: 13px; cursor: pointer; }
-        .entrance-toggle input { appearance: none; position: relative; width: 34px; height: 20px; padding: 0; margin: 0; border: 0; border-radius: 20px; background: #dce3de; cursor: pointer; flex-shrink: 0; }
-        .entrance-toggle input::before { content: ''; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #20382b26; }
-        .entrance-toggle input:checked { background: #236348; }
-        .entrance-toggle input:checked::before { transform: translateX(14px); }
-        .entrance-toggle input:focus-visible { outline: 3px solid #83bca1; outline-offset: 3px; }
-        .route-preference { display: flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 13px; cursor: pointer; }
-        .route-preference input { width: 16px; height: 16px; padding: 0; margin: 0; accent-color: #236348; }
-        .entrance-icon { display: flex; align-items: center; justify-content: center; min-width: 26px; min-height: 26px; border: 1px solid #a6bbae; border-radius: 50%; background: #fff; color: #236348; box-shadow: 0 1px 4px #20382b26; }
-        .entrance-icon svg { width: 16px; height: 16px; flex-shrink: 0; }
         .leaflet-tooltip { transition: opacity .15s ease; }
         .leaflet-zoom-anim .leaflet-tooltip { opacity: 0 !important; }
+        .entrance-icon { display: flex; align-items: center; justify-content: center; min-width: 22px; min-height: 22px; border: 1px solid #a6bbae; border-radius: 50%; background: #fff; color: var(--route); box-shadow: 0 1px 4px #20382b26; }
+        .entrance-icon svg { width: 14px; height: 14px; flex-shrink: 0; }
+        .stair-icon { color: #675389; border-color: #b9aec8; }
         .selection-marker { background: none; border: 0; }
-        .selection-marker svg { display: block; overflow: visible; }
-        .selection-marker .pin-shadow { filter: blur(1.5px); }
-        [hidden] { display: none !important; }
-        .sub-panel { position: absolute; top: 20px; right: 20px; z-index: 1000; width: 260px; max-width: calc(100% - 40px); padding: 12px 14px; border: 1px solid #e4e9e5; border-radius: 12px; background: #fff; font-size: 12px; box-shadow: 0 4px 24px #20382b14; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .3s ease, visibility .3s; }
-        .sub-panel.show { opacity: 1; visibility: visible; pointer-events: auto; }
-        .sub-panel strong { display: block; margin-bottom: 10px; font-size: 13px; }
+        .selection-marker svg { display: block; overflow: visible; filter: drop-shadow(0 2px 3px #20382b40); }
+
+        /* On-map route badges: centred on their coordinate */
+        .pill-anchor { background: none; border: 0; }
+        .pill-anchor > span { position: absolute; left: 0; top: 0; transform: translate(-50%, -50%); display: inline-flex; align-items: center; padding: 5px 10px; border: 2px solid #fff; border-radius: 999px; font: 700 12px/1 system-ui, sans-serif; white-space: nowrap; box-shadow: 0 2px 8px #20382b40; cursor: pointer; transition: transform .15s ease, background .15s; animation: pop-in .2s ease; }
+        .pill-anchor > span:hover { transform: translate(-50%, -50%) scale(1.07); }
+        .route-stair-badge { background: var(--route); color: #fff; }
+        .route-stair-arrival { background: #fff; color: var(--route); border-color: var(--route); }
+        .route-floor-pill { background: #ffffffd9; color: var(--ink); border-color: currentColor; border-style: dashed; font-weight: 600; }
+        .route-floor-pill.is-start { color: var(--route); }
+        .route-floor-pill.is-end { color: var(--coral); }
+        @keyframes pop-in { from { opacity: 0; scale: .85; } to { opacity: 1; scale: 1; } }
+        @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+        /* Floor panels */
+        .sub-panel, .floor-badge { position: absolute; top: 20px; right: 20px; z-index: 1000; font-size: 12px; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .3s ease, visibility .3s; }
+        .sub-panel { width: 260px; max-width: calc(100% - 40px); padding: 12px 14px; border-radius: 14px; }
+        .floor-badge { padding: 7px 14px; border-radius: 999px; }
+        .sub-panel.show, .floor-badge.show { opacity: 1; visibility: visible; pointer-events: auto; }
+        .sub-panel strong, .floor-badge strong { font-size: 13px; color: var(--green); }
+        .sub-panel strong { display: block; margin-bottom: 10px; }
         .floor-buttons { display: flex; gap: 4px; }
-        .floor-buttons button, .route-step { border: 0; border-radius: 7px; padding: 9px 10px; background: #f1f5f2; color: #53665a; font: inherit; font-size: 12px; cursor: pointer; }
-        .floor-buttons button[aria-pressed="true"] { background: #236348; color: #fff; }
-        .floor-buttons button:focus-visible, .route-step:focus-visible { outline: 3px solid #83bca1; outline-offset: 3px; }
+        .floor-buttons button { position: relative; flex: 1; border: 0; border-radius: 8px; padding: 9px 10px; background: var(--wash); color: #53665a; font-size: 12px; cursor: pointer; transition: background .15s, color .15s; }
+        .floor-buttons button[aria-pressed="true"] { background: var(--green); color: #fff; }
+        .floor-buttons button.has-route::after { content: ''; position: absolute; top: 5px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--gold); box-shadow: 0 0 0 2px var(--glass); }
         .sub-panel summary { cursor: pointer; font-weight: 600; margin-top: 12px; }
         .sub-panel .legend-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin-top: 12px; }
         .sub-panel .legend-grid span { display: flex; align-items: center; gap: 6px; }
         .sub-panel .legend-grid i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
         .sub-panel p { margin: 10px 0 0; color: #738078; line-height: 1.5; }
         .leaflet-subPlans-pane, .leaflet-subDetails-pane, .leaflet-subLabels-pane { transition: opacity .3s ease; }
-        .stair-icon { color: #675389; border-color: #b9aec8; }
+
+        /* Indoor plans */
         .sub-room-label { background: none; border: 0; color: #31443a; font-family: system-ui, sans-serif; font-size: 11px; line-height: 1.3; text-align: center; }
-        .sub-label-content { animation: sub-label-fade .3s ease; }
-        @keyframes sub-label-fade { from { opacity: 0; } to { opacity: 1; } }
-        .sub-label-content { width: 100%; }
+        .sub-label-content { width: 100%; animation: fade-in .3s ease; }
         .sub-label-name { display: block; font-weight: 550; overflow-wrap: normal; }
         .sub-label-code { display: block; margin-top: 3px; font-size: 9px; color: #68776e; }
-        .sub-code-only { font-size: 10px; color: #52635a; white-space: nowrap; }
+        .sub-label-inverse { color: #f4f3ef; }
+        .sub-label-inverse .sub-label-code { color: #d9d8d3; }
+        .sub-label-on-light { color: #1d2420; }
+        .sub-label-on-light .sub-label-code { color: #3b443f; }
+        /* Inherit the room's text colour so short codes stay legible on dark rooms. */
+        .sub-code-only { font-size: 10px; white-space: nowrap; }
         .sub-space { cursor: pointer; }
+        .sub-space-selected { stroke: var(--route); stroke-width: 2.5px; filter: drop-shadow(0 0 3px #1b6b4b80); }
         .sub-space:focus, .sub-room-label:focus, .sub-amenity-icon:focus { outline: none; }
         .sub-amenity-icon { display: flex; align-items: center; justify-content: center; border: 1px solid #9daea3; border-radius: 4px; background: #fff; color: #435b4d; font: 600 9px/1 system-ui, sans-serif; box-shadow: 0 1px 3px #20382b14; }
         .sub-lift, .sub-pedway { font-size: 14px; }
-        .sub-pedway { color: #236348; border-color: #7ca28d; }
-        #routeSteps { display: grid; gap: 5px; margin-top: 8px; }
-        #routeSteps:empty { display: none; }
-        .route-step { text-align: left; }
-        @media (max-width: 480px) {
-            .route-panel { top: 12px; left: 12px; max-width: calc(100% - 24px); padding: 16px; }
+        .sub-pedway { color: var(--route); border-color: #7ca28d; }
+
+        @media (max-width: 640px) {
+            .route-panel { top: 10px; left: 10px; width: auto; right: 10px; max-width: none; max-height: calc(100dvh - 20px); padding: 12px 14px; border-radius: 16px; }
+            .panel-toggle { display: grid; place-items: center; }
+            .panel-body { margin-top: 12px; }
             .sub-panel { top: auto; bottom: 96px; right: 12px; width: 200px; padding: 10px; }
+            .floor-badge { top: auto; bottom: 96px; right: 12px; }
             .sub-panel .legend-grid { grid-template-columns: 1fr; }
         }
+        @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
     </style>
 </head>
 <body>
-    <section class="route-panel" aria-label="Plan a campus route">
-        <div class="ac-wrapper"><label for="startLoc">From</label><input id="startLoc" placeholder="Starting location" autocomplete="off"></div>
-        <div class="ac-wrapper"><label for="endLoc">To</label><input id="endLoc" placeholder="Destination" autocomplete="off"></div>
-        <button id="routeBtn">Find route</button>
-        <label class="route-preference"><input id="preferIndoor" type="checkbox">Prefer indoor routes</label>
-        <label class="entrance-toggle" for="showEntrances">Show entrances<input id="showEntrances" type="checkbox" role="switch" checked></label>
-        <label class="entrance-toggle" for="showStairs">Show staircases<input id="showStairs" type="checkbox" role="switch" checked></label>
-        <div id="routeSteps" aria-label="Route floor changes"></div>
+    <section id="routePanel" class="route-panel" aria-label="Plan a campus route">
+        <div class="panel-head">
+            <h1>UAlberta Map</h1>
+            <div class="jump" aria-label="Jump to a building">
+                <button id="jumpSub" type="button" title="Students' Union Building">SUB</button>
+                <button id="jumpCsc" type="button" title="Computing Science Centre">CSC</button>
+            </div>
+            <button id="togglePanel" class="panel-toggle" type="button" aria-expanded="true" aria-controls="routeBody" aria-label="Collapse route planner">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+            </button>
+        </div>
+        <div id="routeBody" class="panel-body">
+            <div class="fields">
+                <div>
+                    <div class="field"><i class="dot dot-start"></i><div class="ac-wrapper"><label class="sr-only" for="startLoc">From</label><input id="startLoc" placeholder="From: starting location" autocomplete="off"></div></div>
+                    <div class="field"><i class="dot dot-end"></i><div class="ac-wrapper"><label class="sr-only" for="endLoc">To</label><input id="endLoc" placeholder="To: destination" autocomplete="off"></div></div>
+                </div>
+                <button id="swapBtn" class="icon-btn" type="button" aria-label="Swap start and destination" title="Swap">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4v16M8 20l-3-3M8 20l3-3M16 20V4M16 4l-3 3M16 4l3 3"/></svg>
+                </button>
+            </div>
+            <div class="actions">
+                <button id="routeBtn" type="button">Find route</button>
+                <button id="clearBtn" type="button" hidden>Clear</button>
+            </div>
+            <div class="chips">
+                <label class="chip">Prefer indoor<input id="preferIndoor" type="checkbox"></label>
+                <label class="chip">Entrances<input id="showEntrances" type="checkbox" checked></label>
+                <label class="chip">Stairs<input id="showStairs" type="checkbox" checked></label>
+            </div>
+            <p id="routeStatus" class="route-status" role="status" aria-live="polite" hidden></p>
+            <div id="routeSteps" aria-label="Route summary and floor changes"></div>
+        </div>
     </section>
     <aside id="subPanel" class="sub-panel" aria-label="SUB floors and legend">
         <strong id="subFloorName">SUB · Main</strong>
@@ -97,7 +190,7 @@
             <button data-floor="1" aria-pressed="true">Main</button>
             <button data-floor="2" aria-pressed="false">Level 2</button>
         </div>
-        <details id="subLegend" open>
+        <details id="subLegend">
             <summary>SUB legend</summary>
             <div class="legend-grid">
                 <span><i style="background:#e3eed3"></i>Student space</span>
@@ -115,8 +208,11 @@
             <p>Traced from UASU’s 2024 plans.</p>
         </details>
     </aside>
+    <div id="cscPanel" class="floor-badge" aria-label="CSC floor"><strong id="cscFloorName">CSC · Level 1</strong></div>
     <div id="map"></div>
     <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+    <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js"></script>
     <script type="module" src="map.js"></script>
 </body>
 </html>

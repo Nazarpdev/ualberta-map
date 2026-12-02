@@ -64,7 +64,8 @@ test('two corridor markers attach to their segment without a vertex detour', () 
     const start = { floor: 2, ...router.toGeo({ floor: 2, x: 449, y: 410 }) };
     const end = { floor: 2, ...router.toGeo({ floor: 2, x: 449, y: 418 }) };
     const path = router.route(start, end);
-    assert.equal(path.points.length, 4);
+    // Only the markers and their corridor attachments, never a graph vertex.
+    assert.ok(path.points.every(n => n.id.startsWith('@')), path.points.map(n => n.id).join(' → '));
     assert.equal(path.points[0].lat, start.lat);
     assert.equal(path.points.at(-1).lon, end.lon);
     assert.ok(path.points.every(n => n.floor === 2));

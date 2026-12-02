@@ -22,9 +22,9 @@ app.UseStaticFiles(new StaticFileOptions
 });
 
 app.MapGet("/api/route", (double slat, double slon, double elat, double elon, RoutingService rs,
-    string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false, bool includeCost = false) =>
+    string? startName = null, string? endName = null, bool avoidSub = false, bool preferIndoor = false, bool includeCost = false, string? avoidBuildings = null) =>
 {
-    var route = rs.GetRouteDetails(slat, slon, elat, elon, startName, endName, avoidSub, preferIndoor);
+    var route = rs.GetRouteDetails(slat, slon, elat, elon, startName, endName, avoidSub, preferIndoor, avoidBuildings);
     return includeCost ? Results.Ok(new { route.Coordinates, route.Cost, preferIndoor }) : Results.Ok(route.Coordinates);
 });
 app.MapGet("/api/locations", (RoutingService rs) => rs.GetLocations());

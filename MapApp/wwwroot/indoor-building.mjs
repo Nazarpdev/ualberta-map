@@ -9,6 +9,7 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
     const data = (await response.json());
     const router = new IndoorRouter(data);
     const bounds = L.latLngBounds(data.bounds);
+    const routeFloors = new Set();
     let floor = data.floors[0].id, visible = false, outline = [], drawnFloor;
     const details = (panel?.querySelector('details') ?? null);
     if (window.matchMedia('(max-width: 480px)').matches && details)
@@ -22,7 +23,7 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
     map.getPane(panes.labels).style.zIndex = '440';
     for (const name of Object.values(panes)) {
         const pane = map.getPane(name);
-        pane.style.transition = 'opacity .3s ease';
+        pane.style.transition = 'opacity 260ms cubic-bezier(0.22, 1, 0.36, 1)';
         pane.style.opacity = '0';
         pane.inert = true;
     }
@@ -57,7 +58,14 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
     function syncFloorUI() {
         if (!panel)
             return;
-        panel.querySelectorAll('[data-floor]').forEach(button => button.setAttribute('aria-pressed', String(Number(button.dataset.floor) === floor)));
+        panel.querySelectorAll('[data-floor]').forEach(button => {
+            const id = Number(button.dataset.floor);
+            button.setAttribute('aria-pressed', String(id === floor));
+            if (routeFloors.has(id))
+                button.classList.add('has-route');
+            else
+                button.classList.remove('has-route');
+        });
         const label = document.getElementById(`${key}FloorName`) ?? panel.querySelector('strong');
         if (label)
             label.textContent = `${titlePrefix} · ${floorName(floor)}`;
@@ -80,7 +88,7 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             stairs.addTo(map);
         else
             map.removeLayer(stairs);
-        plan.refreshLabels();
+        plan.refreshLabels(true);
     }
     function fadeInPanes() {
         // Labels lay out a frame later, so fade after to include them, not pop them.
@@ -94,6 +102,7 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             drawMarkers();
             drawnFloor = floor;
         }
+        plan.setVisible(visible);
         if (!visible) {
             panel?.classList.remove('show');
             setPlanOpacity('0');
@@ -117,27 +126,46 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             render();
         }
     }
-    map.on('moveend', () => { update(); plan.refreshLabels(); });
+    map.on('moveend', update);
+    map.on('zoom', update);
     map.on('zoomstart', () => {
         // Close rather than just CSS-hide tooltips, so they stay faded after zoom.
         plan.closeTooltips();
         stairs.eachLayer(layer => layer.closeTooltip());
     });
     map.on('zoomend', update);
-    // Use the destination zoom so both fades start during the animation.
+    // Use the destination view so both fades start during the animation.
+    // getBounds() still reports the pre-zoom view here, which can include
+    // other buildings when zooming in, so derive the destination bounds.
     map.on('zoomanim', (event) => {
-        const next = event.zoom >= 19 && map.getBounds().intersects(bounds);
+        const half = map.getSize().divideBy(2);
+        const centerPx = map.project(event.center, event.zoom);
+        const target = L.latLngBounds(map.unproject(centerPx.subtract(half), event.zoom), map.unproject(centerPx.add(half), event.zoom));
+        const next = event.zoom >= 19 && target.intersects(bounds);
         if (next !== visible) {
             visible = next;
             render();
         }
+        // After setVisible, so labels are only laid out for a visible plan.
+        if (visible)
+            plan.zoomTo(event.zoom, event.center);
     });
     document.getElementById('showStairs').addEventListener('change', drawMarkers);
-    function focus(value = floor) {
-        setFloor(value);
-        const zoom = Math.max(19, Math.min(20, map.getBoundsZoom(bounds, false, L.point(120, 120))));
-        map.setView(bounds.getCenter(), zoom, { animate: true });
+    function focusPoint(value = floor, lat, lon) {
+        if (value !== floor)
+            setFloor(value);
+        const target = lat !== undefined && lon !== undefined;
+        const center = target ? L.latLng(lat, lon) : bounds.getCenter?.();
+        if (!center)
+            return;
+        const zoom = target ? Math.max(19.5, map.getZoom?.() ?? 19.5)
+            : Math.max(19.25, Math.min(20.25, map.getBoundsZoom ? map.getBoundsZoom(bounds, false, L.point(120, 120)) : 19.5));
+        if (map.flyTo)
+            map.flyTo(center, zoom, { duration: 0.6, easeLinearity: 0.35 });
+        else
+            map.setView(center, zoom, { animate: true });
     }
+    const focus = (value = floor) => focusPoint(value);
     map.on('resize', () => { if (window.matchMedia('(max-width: 480px)').matches && details)
         details.open = false; });
     render();
@@ -156,7 +184,7 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
         });
     }
     async function campusRoute(start, end, preferIndoor) {
-        return requestCampusRoute(start, end, { preferIndoor, avoidSub });
+        return requestCampusRoute(start, end, { preferIndoor, avoidSub, avoidBuildings: [data.building] });
     }
     const campusPoint = (portal) => ({ lat: portal.campus[0], lon: portal.campus[1] });
     const indoorSegments = (points) => floorSegments(points, router).map(segment => ({ ...segment, building: key }));
@@ -166,7 +194,9 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             const a = points[i - 1], b = points[i];
             if (a.floor !== b.floor)
                 transitions.push({ building: key, from: a.floor, to: b.floor,
-                    text: `${a.name}: ${floorName(a.floor)} → ${floorName(b.floor)}` });
+                    text: `${a.name}: ${floorName(a.floor)} → ${floorName(b.floor)}`,
+                    stairName: a.name, direction: b.floor > a.floor ? 'up' : 'down',
+                    lat: a.lat, lon: a.lon, toLat: b.lat, toLon: b.lon });
         }
         return transitions;
     }
@@ -179,6 +209,12 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             return indoor ? { portal, indoor, cost: indoor.cost } : null;
         }).filter((option) => option !== null);
     }
+    const portals = [...router.nodes.values()].filter(n => n.kind === 'entrance' && n.campus);
+    function portalAt(lat, lon) {
+        const metres = (p) => Math.hypot((p.campus[0] - lat) * 111320, (p.campus[1] - lon) * 111320 * Math.cos(lat * Math.PI / 180));
+        return portals.find(portal => metres(portal) < 2);
+    }
+    const portalRoute = (from, to) => router.route({ nodeId: from.id }, { nodeId: to.id });
     async function route(start, end, { preferIndoor = false } = {}) {
         const startIndoor = start.floor != null, endIndoor = end.floor != null;
         if (!startIndoor && !endIndoor) {
@@ -227,28 +263,34 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
         return { segments, transitions: transitionsFor(indoor.points) };
     }
     return {
-        building: key, avoidSub, router, route, floorName, contains: inside, refreshLabels: plan.refreshLabels,
-        indoorOptions, campusPoint, indoorSegments, transitionsFor,
+        building: key, buildingName: data.building, bounds, avoidSub, router, route, floorName, contains: inside, refreshLabels: plan.refreshLabels,
+        indoorOptions, portalAt, portalRoute, campusPoint, indoorSegments, transitionsFor,
         get floor() { return floor; },
         get visible() { return visible; },
         setFloor,
         focus,
+        focusPoint,
+        setRouteFloors(floors) { routeFloors.clear(); floors.forEach(id => routeFloors.add(id)); syncFloorUI(); },
+        setHighlightedRooms: plan.setHighlightedRooms,
         setFootprints(features) { outline = features.filter(f => f.properties?.name === data.building && f.geometry.type === 'Polygon').map(f => f.geometry.coordinates[0]); },
         locations: Object.fromEntries([...names].map(([name, n]) => [name, [n.lat, n.lon]])),
         endpoint(name) {
-            const node = names.get(name) ?? (name === data.building ? router.nodes.get('1:entry-north') : null);
+            const node = names.get(name);
             return node ? { building: key, nodeId: node.id, spaceId: node.spaceId, floor: node.floor, lat: node.lat, lon: node.lon, name } : null;
         },
         click(lat, lon) {
-            // Resolve indoor points at any zoom; visibility only controls the
-            // drawn floor plan, not routing. Pins placed while zoomed out keep
-            // their floor so the indoor legs still appear after zooming in.
             if (!inside(lat, lon))
                 return { lat, lon };
+            // Zoomed out, the building is just another campus destination.
+            if (!visible)
+                return { lat, lon, name: data.building };
             const point = { building: key, lat, lon, floor, name: `${titlePrefix} · ${floorName(floor)}` };
-            if (!router.locate(point))
+            if (router.locate(point))
+                return point;
+            const found = router.findSpaceAt(floor, lat, lon);
+            if (!found)
                 throw new Error('Select a room or an open indoor area.');
-            return point;
+            return { building: key, nodeId: found.id, spaceId: found.spaceId, floor: found.floor, lat: found.lat, lon: found.lon, name: title(found) };
         }
     };
 }

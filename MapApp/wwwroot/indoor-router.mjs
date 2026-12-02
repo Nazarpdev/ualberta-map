@@ -6,12 +6,20 @@ export class IndoorRouter {
     nodes;
     spaces;
     graph;
+    /** Room nodes a route may cross: suites flagged `passage` and pedway links. */
+    passageNodes = new Set();
     constructor(data) {
         this.data = data;
         this.nodes = new Map(data.nodes.map(node => [node.id, { ...node, ...this.toGeo(node) }]));
         this.spaces = new Map();
+        for (const node of data.nodes)
+            if (node.amenity === 'pedway')
+                this.passageNodes.add(node.id);
         for (const floor of data.floors) {
             floor.spaces.forEach((space, index) => {
+                const door = space.node ?? space.destination;
+                if (space.passage === true && door)
+                    this.passageNodes.add(door);
                 if (space.node || space.destination)
                     return;
                 const box = space.labelBox;
@@ -118,6 +126,16 @@ export class IndoorRouter {
         }
         return best;
     }
+    /** The traced room under a geographic point on `floorId`, if any. */
+    findSpaceAt(floorId, lat, lon) {
+        const { x, y } = this.toPlan({ floor: floorId, lat, lon });
+        const spaces = this.data.floors.find(f => f.id === floorId)?.spaces ?? [];
+        const index = spaces.findIndex(space => space.category !== 'Corridors' && space.polygon && inside([x, y], space.polygon));
+        if (index < 0)
+            return null;
+        const space = spaces[index];
+        return this.nodes.get(space.node ?? space.destination ?? '') ?? this.spaces.get(`${floorId}:space:${index}`) ?? null;
+    }
     route(start, end) {
         const first = this.locate(start), last = this.locate(end);
         if (!first || !last)
@@ -152,6 +170,9 @@ export class IndoorRouter {
             if (current === b)
                 break;
             for (const edge of graph.get(current)) {
+                // Rooms are destinations, never shortcuts between corridors.
+                if (edge.id !== b && nodes.get(edge.id)?.kind === 'room' && !this.passageNodes.has(edge.id))
+                    continue;
                 const cost = costs.get(current) + edge.cost;
                 if (cost >= (costs.get(edge.id) ?? Infinity))
                     continue;
@@ -192,6 +213,10 @@ export class IndoorRouter {
         if (!floor.footprint || !inside(a, floor.footprint) || !inside(b, floor.footprint) || crosses(floor.footprint))
             return false;
         if ((floor.partitions ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p))))
+            return false;
+        if ((floor.walls ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p))))
+            return false;
+        if ((floor.outline ?? []).some(line => line.slice(1).some((p, i) => intersects(a, b, line[i], p))))
             return false;
         return !(floor.spaces ?? []).some(space => space.polygon && space.category !== 'Corridors'
             && (inside(a, space.polygon) || inside(b, space.polygon) || crosses(space.polygon)));
