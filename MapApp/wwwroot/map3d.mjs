@@ -8,7 +8,7 @@ const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
 const HOVER_EMISSIVE = 0x3a3a3a;
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
-const ENTER_MS = 900, FLATTEN_MS = 800, SINK_MS = 450, FADE_MS = 250;
+const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t) => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
@@ -43,9 +43,12 @@ export function createMap3d(options) {
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
     scene.add(hemi, sun);
     const buildings = [];
-    const baseMatrix = new THREE.Matrix4(), modelMatrix = new THREE.Matrix4();
-    /** How far the buildings have risen out of the ground: 0 flat, 1 full height. */
-    let rise = 0;
+    const modelMatrix = new THREE.Matrix4();
+    /** Building opacity: 0 invisible, 1 solid. */
+    let opacity = 0;
+    // While fading, a depth-only pass first, so only the front-most surfaces
+    // blend (otherwise back walls show through front walls mid-fade).
+    const depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
     let origin = null, metre = 1;
     let renderer = null;
     let haveMatrix = false;
@@ -63,12 +66,17 @@ export function createMap3d(options) {
             }
         },
         render(_gl, args) {
-            if (!renderer || !origin || rise <= 0.001)
+            if (!renderer || !origin || opacity <= 0.001)
                 return;
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix).multiply(modelMatrix);
             camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
             haveMatrix = true;
             renderer.resetState();
+            if (opacity < 1) {
+                scene.overrideMaterial = depthOnly;
+                renderer.render(scene, camera);
+                scene.overrideMaterial = null;
+            }
             renderer.render(scene, camera);
         },
         onRemove() { renderer?.dispose(); }
@@ -87,8 +95,7 @@ export function createMap3d(options) {
         metre = origin.meterInMercatorCoordinateUnits();
         // Mercator y points south; flipping it here keeps the meshes in
         // east/north/up metres and the overall transform right-handed.
-        baseMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
-        setRise(rise);
+        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
         for (const item of data.buildings) {
             const geometry = new THREE.BufferGeometry();
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
@@ -101,44 +108,51 @@ export function createMap3d(options) {
             scene.add(mesh);
             buildings.push({ data: item, mesh, material, indoor: Boolean(key) && indoorKeys.has(key), key });
         }
+        setOpacity(opacity);
         applyColours();
-        // Data that arrives after the tilt-in still grows out of the ground.
-        if (!container.hidden && !riseAnimation) {
-            setRise(0);
-            void animateRise(1, ENTER_MS);
+        // Data that arrives after the tilt-in still fades in.
+        if (!container.hidden && !fadeAnimation) {
+            setOpacity(0);
+            void animateOpacity(1, ENTER_MS);
         }
     }
-    // --- rising and sinking ---------------------------------------------
-    function setRise(value) {
-        rise = value;
-        // Scale heights only (local z); never fully zero, so the matrix stays invertible.
-        modelMatrix.copy(baseMatrix).scale(new THREE.Vector3(1, 1, Math.max(rise, 1e-3)));
+    // --- fading in and out ----------------------------------------------
+    function setOpacity(value) {
+        opacity = value;
+        const transparent = opacity < 1;
+        for (const { material } of buildings) {
+            if (material.transparent !== transparent) {
+                material.transparent = transparent;
+                material.needsUpdate = true;
+            }
+            material.opacity = opacity;
+        }
         map.triggerRepaint();
     }
-    let riseAnimation = null;
-    /** Animate `rise` to `to`; resolves when done or when another animation replaces it. */
-    function animateRise(to, duration) {
-        riseAnimation?.finish();
-        if (!motion() || rise === to) {
-            setRise(to);
+    let fadeAnimation = null;
+    /** Animate `opacity` to `to`; resolves when done or when another animation replaces it. */
+    function animateOpacity(to, duration) {
+        fadeAnimation?.finish();
+        if (!motion() || opacity === to) {
+            setOpacity(to);
             return Promise.resolve();
         }
-        const from = rise, start = performance.now();
+        const from = opacity, start = performance.now();
         return new Promise(resolve => {
             const animation = {
                 frame: 0,
-                finish: () => { cancelAnimationFrame(animation.frame); if (riseAnimation === animation)
-                    riseAnimation = null; resolve(); }
+                finish: () => { cancelAnimationFrame(animation.frame); if (fadeAnimation === animation)
+                    fadeAnimation = null; resolve(); }
             };
             const step = (now) => {
                 const t = Math.min(1, (now - start) / duration);
-                setRise(from + (to - from) * ease(t));
+                setOpacity(from + (to - from) * ease(t));
                 if (t < 1)
                     animation.frame = requestAnimationFrame(step);
                 else
                     animation.finish();
             };
-            riseAnimation = animation;
+            fadeAnimation = animation;
             animation.frame = requestAnimationFrame(step);
         });
     }
@@ -148,8 +162,8 @@ export function createMap3d(options) {
     const byMesh = (object) => buildings.find(building => building.mesh === object);
     /** The building under a screen point: the nearest mesh along the camera ray. */
     function pick(point) {
-        if (!haveMatrix || !buildings.length || rise < 1)
-            return null; // the ray would miss half-risen meshes
+        if (!haveMatrix || !buildings.length || opacity <= 0.001)
+            return null;
         const canvas = map.getCanvas();
         const x = (point.x / canvas.clientWidth) * 2 - 1, y = 1 - (point.y / canvas.clientHeight) * 2;
         const near = new THREE.Vector3(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
@@ -280,9 +294,9 @@ export function createMap3d(options) {
             map.resize();
             const { center, zoom } = leafletToMaplibre(view);
             map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
-            setRise(0);
+            setOpacity(0);
             map.easeTo({ pitch: PITCH, duration: ENTER_MS, easing: ease, animate: motion() });
-            void animateRise(1, ENTER_MS);
+            void animateOpacity(1, ENTER_MS);
         },
         flatten(snapZoom = zoom => zoom) {
             map.stop();
@@ -297,13 +311,13 @@ export function createMap3d(options) {
             const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
             if (!motion()) {
                 map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
-                setRise(0);
+                setOpacity(0);
                 return Promise.resolve(target);
             }
-            // Already looking straight down: just sink the buildings.
+            // Already looking straight down: just fade the buildings out.
             if (flat)
-                return animateRise(0, SINK_MS).then(() => target);
-            void animateRise(0, FLATTEN_MS);
+                return animateOpacity(0, FADE_OUT_MS).then(() => target);
+            void animateOpacity(0, FLATTEN_MS);
             return new Promise(resolve => {
                 const done = () => { clearTimeout(timer); map.off('moveend', done); resolve(current()); };
                 const timer = setTimeout(done, FLATTEN_MS * 2 + 500); // only if moveend never comes
