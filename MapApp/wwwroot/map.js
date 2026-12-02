@@ -720,41 +720,53 @@ async function load3d() {
         onSelectPoint: at => selectPoint({ lat: at.lat, lon: at.lng })
     });
 }
+/** Leaflet only shows zooms on its 0.25 snap grid within its zoom limits. */
+const snapZoom = (zoom) => Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), Math.round(zoom * 4) / 4));
 /** Switch between the Leaflet map and the 3D view, carrying the view across.
- *  Leaving 3D is synchronous so callers can act on the 2D map right after. */
-async function set3d(on) {
+ *  Switches run one after another, so a click mid-animation waits its turn. */
+let switching = Promise.resolve();
+function set3d(on) {
+    switching = switching.then(() => apply3d(on)).catch(error => console.error(error));
+    return switching;
+}
+async function apply3d(on) {
     if (on === Boolean(view3d?.visible))
         return;
-    if (!on) {
-        const view = view3d.hide();
-        document.body.classList.remove('is-3d');
-        map.setView([view.lat, view.lng], view.zoom, { animate: false });
-        updateToggle(false);
-        return;
-    }
     toggle3d.disabled = true;
     try {
-        view3d ??= await load3d();
-        document.body.classList.add('is-3d');
-        sync3d();
-        const center = map.getCenter();
-        view3d.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
-        updateToggle(true);
-    }
-    catch (error) {
-        console.error(error);
-        el('map3d').hidden = true;
-        document.body.classList.remove('is-3d');
-        setStatus('The 3D view could not be started in this browser.', true);
+        if (!on) {
+            // Flatten the 3D camera to exactly what Leaflet will show, swap Leaflet in
+            // underneath, then fade the 3D layer out over it.
+            const view = await view3d.flatten(snapZoom);
+            map.setView([view.lat, view.lng], view.zoom, { animate: false });
+            document.body.classList.remove('is-3d');
+            updateToggle(false);
+            await view3d.hide(true);
+            return;
+        }
+        try {
+            view3d ??= await load3d();
+            document.body.classList.add('is-3d');
+            sync3d();
+            const center = map.getCenter();
+            view3d.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
+            updateToggle(true);
+        }
+        catch (error) {
+            console.error(error);
+            el('map3d').hidden = true;
+            document.body.classList.remove('is-3d');
+            setStatus('The 3D view could not be started in this browser.', true);
+        }
     }
     finally {
         toggle3d.disabled = false;
     }
 }
-/** Floor plans only exist in 2D: leave 3D before showing one. */
-function in2d(action) {
+/** Floor plans only exist in 2D: leave 3D (after its animation) before showing one. */
+async function in2d(action) {
     if (view3d?.visible)
-        void set3d(false);
+        await set3d(false);
     action();
 }
 toggle3d.onclick = () => void set3d(!view3d?.visible);

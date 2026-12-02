@@ -8,6 +8,7 @@ const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' };
 const HOVER_EMISSIVE = 0x3a3a3a;
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
+const FLATTEN_MS = 800, FADE_MS = 250;
 const LAYER_ID = 'campus-buildings-3d';
 export function createMap3d(options) {
     const { container, campusBounds } = options;
@@ -237,11 +238,39 @@ export function createMap3d(options) {
             map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
             map.easeTo({ pitch: PITCH, duration: 900, animate: motion() });
         },
-        hide() {
+        flatten(snapZoom = zoom => zoom) {
             map.stop();
             hover(null);
+            container.style.pointerEvents = 'none';
+            const current = () => {
+                const view = maplibreToLeaflet({ center: clampCenter(map.getCenter().toArray(), campusBounds), zoom: map.getZoom() });
+                return { ...view, zoom: snapZoom(view.zoom) };
+            };
+            const target = current();
+            const { center, zoom } = leafletToMaplibre(target);
+            const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
+            if (flat || !motion()) {
+                map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
+                return Promise.resolve(target);
+            }
+            return new Promise(resolve => {
+                const done = () => { clearTimeout(timer); map.off('moveend', done); resolve(current()); };
+                const timer = setTimeout(done, FLATTEN_MS + 400); // in case moveend never comes
+                map.once('moveend', done);
+                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration: FLATTEN_MS });
+            });
+        },
+        async hide(fade = false) {
+            map.stop();
+            hover(null);
+            container.style.pointerEvents = 'none'; // the 2D map underneath takes input right away
+            if (fade && motion()) {
+                container.style.transition = `opacity ${FADE_MS}ms ease`;
+                container.style.opacity = '0';
+                await new Promise(resolve => setTimeout(resolve, FADE_MS));
+            }
             container.hidden = true;
-            return maplibreToLeaflet({ center: map.getCenter().toArray(), zoom: map.getZoom() });
+            container.style.transition = container.style.opacity = container.style.pointerEvents = '';
         },
         setRoute(lines) {
             routeData = routeGeoJSON(lines);
