@@ -6,6 +6,8 @@ import {
     clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
 } from './map3d-data.mjs';
 import type { Bounds, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
+import { installStreetDetails } from './street-details.mjs';
+import type { StreetDetailsController, StreetDetailsData } from './street-details.mjs';
 
 export type { LeafletView } from './map3d-data.mjs';
 export interface LatLon { lat: number; lon: number }
@@ -46,6 +48,8 @@ export interface Map3d {
     /** The 2D map's building outlines and pedways (features tagged `kind` and
      *  `mapped`), drawn on the ground and cross-faded with the 3D buildings. */
     setOutlines(outlines: GeoJSON.FeatureCollection): void;
+    /** Precomputed high-zoom street details (roads, lanes, crosswalks, paths, bikeways, LRT). */
+    setStreetData(data: StreetDetailsData): void;
     flyToPoint(point: LatLon): void;
     flyToBounds(points: [number, number][], padding: Padding, maxZoom?: number): void;
 }
@@ -331,6 +335,8 @@ export function createMap3d(options: Map3dOptions): Map3d {
 
     // --- style, route and markers --------------------------------------
     let routeData = routeGeoJSON([]);
+    let streetData: StreetDetailsData | null = null;
+    let streetDetails: StreetDetailsController | null = null;
     let loaded = false;
     map.on('load', () => {
         loaded = true;
@@ -343,6 +349,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (item.type === 'fill-extrusion') map.setLayoutProperty(item.id, 'visibility', 'none');
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint) translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
+        streetDetails = installStreetDetails(map, { beforeId: firstSymbol, initialData: streetData });
         map.addSource('outlines3d', { type: 'geojson', data: outlineData });
         const building = ['==', ['get', 'kind'], 'building'] as maplibregl.FilterSpecification;
         map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
@@ -488,6 +495,10 @@ export function createMap3d(options: Map3dOptions): Map3d {
         setOutlines(outlines) {
             outlineData = outlines;
             if (loaded) (map.getSource('outlines3d') as GeoJSONSource | undefined)?.setData(outlineData);
+        },
+        setStreetData(data) {
+            streetData = data;
+            streetDetails?.setData(data);
         },
         setRoute(lines) {
             routeData = routeGeoJSON(lines);

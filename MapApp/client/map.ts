@@ -5,8 +5,11 @@ import { requestCampusRoute } from './route-client.mjs';
 import type { CampusRoute } from './route-client.mjs';
 import type { IndoorBuilding, IndoorOption, RouteResult, RouteSegment, RouteTransition, SelectedPoint } from './indoor-building.mjs';
 import type * as GeoJSON from 'geojson';
+import type { Map as MaplibreMap } from 'maplibre-gl';
 import { toPadding } from './map3d-data.mjs';
 import type { Map3d } from './map3d.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails } from './street-details.mjs';
+import type { LrtDetailsData, StreetDetailsController, StreetDetailsData } from './street-details.mjs';
 
 const centerLimit = L.latLngBounds(
     [53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
@@ -45,6 +48,7 @@ const addFallbackTiles = () => L.tileLayer(
     }
 ).addTo(map);
 
+let streetDetails2d: StreetDetailsController | null = null;
 const maplibreGL = (L as unknown as { maplibreGL?: (options: Record<string, unknown>) => L.Layer }).maplibreGL;
 if (maplibreGL) {
     try {
@@ -52,7 +56,10 @@ if (maplibreGL) {
             style: 'https://tiles.openfreemap.org/styles/bright',
             updateInterval: 0,
             padding: 0.15
-        }).addTo(map) as L.Layer & { _container?: HTMLElement; _glMap?: { jumpTo(o: unknown): void }; _zooming?: boolean; _update?: () => void };
+        }).addTo(map) as L.Layer & { _container?: HTMLElement; _glMap?: MaplibreMap; _zooming?: boolean; _update?: () => void };
+        if (glLayer._glMap) {
+            streetDetails2d = installStreetDetails(glLayer._glMap);
+        }
         // Keep the GL container pinned to the viewport during Leaflet flyTo zoom frames.
         map.on('zoom', () => {
             if (!glLayer._container || !glLayer._zooming) return;
@@ -80,6 +87,9 @@ let returnRow: { button: HTMLButtonElement; building: IndoorBuilding; floor: num
 let view3d: Map3d | null = null;
 /** The building outlines and pedways, for the 3D view to cross-fade with its buildings. */
 let outlines3d: GeoJSON.FeatureCollection | null = null;
+/** High-zoom campus street details shared between the 2D and 3D MapLibre maps. */
+let streetDetailsData: StreetDetailsData | null = null;
+let lrtDetailsData: LrtDetailsData | null = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -217,6 +227,21 @@ function resolveName(name: string): SelectedPoint | null {
     return location ? { lat: location[0], lon: location[1], name } : null;
 }
 
+fetch('/campus-lrt.geojson')
+    .then(res => (res.ok ? res.json() as Promise<GeoJSON.FeatureCollection> : null))
+    .then(raw => {
+        if (!raw) return;
+        lrtDetailsData = buildLrtDetails(raw);
+        if (streetDetailsData) {
+            streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+            streetDetails2d?.setData(streetDetailsData);
+            view3d?.setStreetData(streetDetailsData);
+        } else {
+            streetDetails2d?.setLrtData(lrtDetailsData);
+        }
+    })
+    .catch((error: unknown) => console.warn('LRT track details skipped:', error));
+
 fetch('/map.geojson')
     .then(res => {
         if (!res.ok) throw new Error(`Map data failed to load (${res.status})`);
@@ -235,6 +260,10 @@ fetch('/map.geojson')
     })
     .then((data: GeoJSON.FeatureCollection) => {
         indoorBuildings.forEach(building => building.setFootprints(data.features));
+        streetDetailsData = buildStreetDetails(data);
+        if (lrtDetailsData) streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+        streetDetails2d?.setData(streetDetailsData);
+        view3d?.setStreetData(streetDetailsData);
         const mapped = new Set(indoorBuildings.map(building => building.buildingName));
         outlines3d = { type: 'FeatureCollection', features: data.features.flatMap(feature => {
             const kind = isBuildingOutline(feature) ? 'building' : isPedway(feature) ? 'pedway' : null;
@@ -717,6 +746,7 @@ async function load3d(): Promise<Map3d> {
         onSelectPoint: at => selectPoint({ lat: at.lat, lon: at.lng })
     });
     if (outlines3d) view.setOutlines(outlines3d);
+    if (streetDetailsData) view.setStreetData(streetDetailsData);
     return view;
 }
 

@@ -2,6 +2,7 @@
  *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
 import * as THREE from 'three';
 import { clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
+import { installStreetDetails } from './street-details.mjs';
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
 const ROUTE_COLOR = '#1b6b4b';
@@ -293,6 +294,8 @@ export function createMap3d(options) {
     });
     // --- style, route and markers --------------------------------------
     let routeData = routeGeoJSON([]);
+    let streetData = null;
+    let streetDetails = null;
     let loaded = false;
     map.on('load', () => {
         loaded = true;
@@ -308,6 +311,7 @@ export function createMap3d(options) {
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint)
                 translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
+        streetDetails = installStreetDetails(map, { beforeId: firstSymbol, initialData: streetData });
         map.addSource('outlines3d', { type: 'geojson', data: outlineData });
         const building = ['==', ['get', 'kind'], 'building'];
         map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
@@ -459,6 +463,10 @@ export function createMap3d(options) {
             outlineData = outlines;
             if (loaded)
                 map.getSource('outlines3d')?.setData(outlineData);
+        },
+        setStreetData(data) {
+            streetData = data;
+            streetDetails?.setData(data);
         },
         setRoute(lines) {
             routeData = routeGeoJSON(lines);
