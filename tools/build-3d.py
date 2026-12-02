@@ -179,48 +179,148 @@ def _neighbor_coord(coords, idx, step):
     return None
 
 
-def extract_pedways(pedway_features, lines_tm, outlines, shapes, buildings, to_wgs, merc, o_merc, scale):
-    """Anchor, project, clean, and size elevated campus pedways in local metre coordinates."""
+def _tm_to_local_geom(geom, to_wgs, merc, o_merc, scale):
+    """Transform a 2D shapely geometry from 3TM coordinates into local metres."""
     import numpy as np
+    from shapely.ops import transform as shp_transform
+
+    if geom.is_empty:
+        return geom
+
+    def _fn(x, y, z=None):
+        if len(x) == 0:
+            return x, y
+        pts = np.column_stack([x, y])
+        lonlat = np.asarray(to_wgs.TransformPoints(pts.tolist()))[:, :2]
+        xy = (merc(lonlat) - o_merc) * scale
+        return xy[:, 0], xy[:, 1]
+
+    return shp_transform(_fn, geom)
+
+
+def _mesh_footprint_2d(tris, fallback_hull=False):
+    """Compute a 2D shapely footprint from horizontal/sloped triangles of a (T, 3, 3) mesh."""
+    import numpy as np
+    import shapely
+
+    if not len(tris):
+        return shapely.Polygon()
+    cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    horiz = 0.5 * np.abs(cross[:, 2]) >= MIN_TRI_AREA
+    if np.any(horiz):
+        fp = shapely.union_all(shapely.polygons(tris[horiz, :, :2])).buffer(0)
+        if not fp.is_empty:
+            return fp
+    if fallback_hull:
+        return shapely.MultiPoint(tris[:, :, :2].reshape(-1, 2)).convex_hull.buffer(0)
+    return shapely.Polygon()
+
+
+def strip_protruding_pedway_components(local, outline_local, outdoor_pedways_local):
+    """Drop disconnected 3D sub-components that protrude outside outline_local into outdoor pedways."""
+    import numpy as np
+
+    if len(local) == 0 or outline_local.is_empty or outline_local.area <= 0 or outdoor_pedways_local.is_empty:
+        return local, 0
+
+    q_flat = np.round(local * 10.0).astype(np.int32).reshape(-1, 3)
+    _, v_inv = np.unique(q_flat, axis=0, return_inverse=True)
+    tri_verts = v_inv.reshape(-1, 3)
+    n_verts = int(tri_verts.max()) + 1
+
+    parent = list(range(n_verts))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b, c in tri_verts.tolist():
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+        ra, rc = find(a), find(c)
+        if ra != rc:
+            if ra < rc:
+                parent[rc] = ra
+            else:
+                parent[ra] = rc
+
+    comps_map = {}
+    for t_idx, a in enumerate(tri_verts[:, 0].tolist()):
+        comps_map.setdefault(find(a), []).append(t_idx)
+    components = list(comps_map.values())
+    if len(components) <= 1:
+        return local, 0
+
+    keep_mask = np.ones(len(local), dtype=bool)
+    stripped = 0
+    for idxs in components:
+        comp_fp = _mesh_footprint_2d(local[idxs], fallback_hull=True)
+        if comp_fp.is_empty or comp_fp.area < 1.0:
+            continue
+        outside = comp_fp.difference(outline_local)
+        outside_frac = outside.area / comp_fp.area
+        overlap_frac = (outside.intersection(outdoor_pedways_local).area / outside.area) if outside.area > 0 else 0.0
+        if (outside_frac >= 0.45
+                and comp_fp.area < 0.35 * outline_local.area
+                and overlap_frac >= 0.30):
+            keep_mask[idxs] = False
+            stripped += 1
+
+    if stripped == 0 or not np.any(keep_mask):
+        return local, 0
+    return local[keep_mask], stripped
+
+
+def extract_pedways(pedway_features, lines_local, buildings):
+    """Anchor, clean, and size elevated campus pedways against actual 3D building footprints."""
     import shapely
     from shapely.geometry import Point
 
-    nb_indices = [i for i, f in enumerate(outlines) if (f['properties'].get('building') or '').lower() != 'bridge']
-    nb_shapes = [shapes[i] for i in nb_indices]
-    nb_ids = [outlines[i]['properties']['@id'] for i in nb_indices]
-    nb_tree = shapely.STRtree(nb_shapes) if nb_shapes else None
-    height_by_id = {b['id']: b['height'] for b in buildings}
+    mesh_fps = []
+    mesh_heights = []
+    for b in buildings:
+        if b.get('is_bridge'):
+            continue
+        fp = _mesh_footprint_2d(b['local'], fallback_hull=True)
+        if not fp.is_empty:
+            mesh_fps.append(fp)
+            mesh_heights.append(b['height'])
+    mesh_tree = shapely.STRtree(mesh_fps) if mesh_fps else None
 
     pedways = []
-    for k, (feat, line_tm) in enumerate(zip(pedway_features, lines_tm)):
-        coords = [(float(c[0]), float(c[1])) for c in line_tm.coords]
+    for k, (feat, line_local) in enumerate(zip(pedway_features, lines_local)):
+        coords = [(float(c[0]), float(c[1])) for c in line_local.coords]
         if len(coords) < 2:
             continue
 
-        # Smart endpoint anchoring into adjacent non-bridge buildings (skipping pedway junctions)
+        # Smart endpoint anchoring into adjacent non-bridge building meshes (skipping pedway junctions)
         for end_idx, step in ((0, 1), (-1, -1)):
             p0 = coords[end_idx]
             pt = Point(p0)
-            if any(lines_tm[m].distance(pt) <= 1.0 for m in range(len(lines_tm)) if m != k):
+            if any(lines_local[m].distance(pt) <= 1.0 for m in range(len(lines_local)) if m != k):
                 continue
-            if nb_tree is None:
+            if mesh_tree is None:
                 continue
-            poly = nb_shapes[int(nb_tree.nearest(pt))]
-            dist_to_bldg = poly.distance(pt)
-            if dist_to_bldg <= 2.0 and (not poly.covers(pt) or poly.boundary.distance(pt) < 0.5):
+            mesh_fp = mesh_fps[int(mesh_tree.nearest(pt))]
+            dist_to_mesh = mesh_fp.distance(pt)
+            if dist_to_mesh <= 4.5 and (not mesh_fp.covers(pt) or mesh_fp.boundary.distance(pt) < 0.6):
                 nbr = _neighbor_coord(coords, end_idx, step)
                 if nbr is None:
                     continue
                 dx, dy = p0[0] - nbr[0], p0[1] - nbr[1]
                 seg_len = math.hypot(dx, dy)
-                ext_dist = min(2.0, dist_to_bldg + 0.75)
+                ext_dist = min(5.0, dist_to_mesh + 0.85)
                 cand = (p0[0] + dx / seg_len * ext_dist, p0[1] + dy / seg_len * ext_dist)
-                if poly.contains(Point(cand)):
+                if mesh_fp.contains(Point(cand)):
                     coords[end_idx] = cand
 
-        lonlat = np.array(to_wgs.TransformPoints(coords))[:, :2]
-        xy = (merc(lonlat) - o_merc) * scale
-        rounded = [[round(float(x), 2), round(float(y), 2)] for x, y in xy]
+        rounded = [[round(x, 2), round(y, 2)] for x, y in coords]
 
         cleaned = []
         for pt_xy in rounded:
@@ -247,12 +347,12 @@ def extract_pedways(pedway_features, lines_tm, outlines, shapes, buildings, to_w
             lvl = parse_first_float(props.get('level'))
             z_bottom = 8.0 if ((lay is not None and lay >= 2) or (lvl is not None and lvl >= 2)) else 4.5
 
-        if nb_tree is not None:
+        if mesh_tree is not None:
             adj_heights = []
             for ep in (Point(coords[0]), Point(coords[-1])):
-                for bi in nb_tree.query(ep.buffer(2.0)):
-                    if nb_shapes[bi].distance(ep) <= 2.0 and nb_ids[bi] in height_by_id:
-                        adj_heights.append(height_by_id[nb_ids[bi]])
+                for bi in mesh_tree.query(ep.buffer(2.0)):
+                    if mesh_fps[bi].distance(ep) <= 2.0:
+                        adj_heights.append(mesh_heights[bi])
             if adj_heights:
                 min_adj_h = min(adj_heights)
                 if min_adj_h >= 6.0:
@@ -794,7 +894,8 @@ def main():
         props = outlines[i]['properties']
         buildings.append(dict(id=props['@id'], name=props.get('name') or None, center=[round(clon, 6), round(clat, 6)],
                               lonlat=lonlat, z=pts[:, 2] - pts[:, 2].min(), meshes=len(parts),
-                              fallback=False, props=props))
+                              fallback=False, outline_idx=i,
+                              is_bridge=(props.get('building') or '').lower() == 'bridge', props=props))
 
     matched = set(groups)
     unmatched_indices = [i for i in targets if i not in matched and i not in suppressed_bridges]
@@ -812,18 +913,43 @@ def main():
         clon, clat = to_wgs.TransformPoint(center.x, center.y)[:2]
         buildings.append(dict(id=props['@id'], name=props.get('name') or None, center=[round(clon, 6), round(clat, 6)],
                               lonlat=lonlat, z=pts[:, 2] - pts[:, 2].min(), meshes=0,
-                              fallback=True, props=props))
+                              fallback=True, outline_idx=i,
+                              is_bridge=(props.get('building') or '').lower() == 'bridge', props=props))
 
     allpts = np.concatenate([b['lonlat'] for b in buildings])
     origin = [round(float(v), 6) for v in (allpts.min(axis=0) + allpts.max(axis=0)) / 2]
     o_merc = merc(np.array([origin]))[0]
     scale = math.cos(math.radians(origin[1]))
 
+    pedway_lines_local = [_tm_to_local_geom(line, to_wgs, merc, o_merc, scale) for line in pedway_lines_tm]
+    needed_outlines = {b['outline_idx'] for b in buildings} | {
+        i for i, f in enumerate(outlines) if (f['properties'].get('building') or '').lower() != 'bridge'
+    }
+    outlines_local = {
+        i: _tm_to_local_geom(shapes[i], to_wgs, merc, o_merc, scale).buffer(0)
+        for i in needed_outlines
+    }
+    nb_outlines_list = [
+        outlines_local[i] for i, f in enumerate(outlines)
+        if (f['properties'].get('building') or '').lower() != 'bridge'
+    ]
+    all_nb_outlines_local = shapely.union_all(nb_outlines_list).buffer(0) if nb_outlines_list else shapely.Polygon()
+    if pedway_lines_local:
+        outdoor_spans = [line.difference(all_nb_outlines_local) for line in pedway_lines_local]
+        outdoor_pedways_local = shapely.union_all(outdoor_spans).buffer(4.5)
+    else:
+        outdoor_pedways_local = shapely.GeometryCollection()
+
     triangles = 0
     roof_flips = 0
+    stripped_components = 0
+    stripped_buildings = []
+    cameron_added_tris = 0
     valid_buildings = []
     for b in buildings:
         props = b.pop('props')
+        outline_idx = b.pop('outline_idx')
+        outline_local = outlines_local[outline_idx]
         xy = (merc(b.pop('lonlat')) - o_merc) * scale
         local = np.round(np.column_stack([xy, b.pop('z')]), 2).reshape(-1, 3, 3)
         cross = np.cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
@@ -832,12 +958,36 @@ def main():
         local, cross, norm = local[keep], cross[keep], norm[keep]
         if not len(local):
             continue
+        if not b['fallback']:
+            local, n_stripped = strip_protruding_pedway_components(local, outline_local, outdoor_pedways_local)
+            if n_stripped:
+                stripped_components += n_stripped
+                stripped_buildings.append(f"{b['name'] or '(unnamed)'} [{b['id']}] x{n_stripped}")
+                cross = np.cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
+                norm = np.linalg.norm(cross, axis=1)
         h_local = float(local[:, :, 2].max())
         if not b['fallback']:
             roof = (np.abs(cross[:, 2]) > 0.65 * norm) & (local[:, :, 2].mean(axis=1) > 0.5 * h_local)
             if roof.any() and cross[roof, 2].sum() < 0:
                 local = local[:, [0, 2, 1], :]
                 roof_flips += 1
+        if b['id'] == 'way/51060519' and not b['fallback']:
+            mesh_fp = _mesh_footprint_2d(local, fallback_hull=False)
+            missing = outline_local.difference(mesh_fp)
+            wing_parts = []
+            for part in iter_polygons(missing, min_area=40.0):
+                wing = part.buffer(0.5).intersection(outline_local).buffer(0)
+                w_tris = extrude_outline(wing, 9.5)
+                if len(w_tris):
+                    wing_parts.append(np.round(w_tris, 2).reshape(-1, 3, 3))
+            if wing_parts:
+                wing_arr = np.concatenate(wing_parts, axis=0)
+                w_cross = np.cross(wing_arr[:, 1] - wing_arr[:, 0], wing_arr[:, 2] - wing_arr[:, 0])
+                wing_arr = wing_arr[0.5 * np.linalg.norm(w_cross, axis=1) >= MIN_TRI_AREA]
+                if len(wing_arr):
+                    local = np.concatenate([local, wing_arr], axis=0)
+                    h_local = float(local[:, :, 2].max())
+                    cameron_added_tris = len(wing_arr)
         b['local'] = local
         b['height'] = round(h_local, 2)
         b['levels'] = building_levels(props, b['height'])
@@ -852,13 +1002,11 @@ def main():
     t_ao0 = time.perf_counter()
     total_verts, unique_verts, ao_all = bake_ao(buildings)
     t_ao = time.perf_counter() - t_ao0
+
+    pedways = extract_pedways(pedway_features, pedway_lines_local, buildings)
     for b in buildings:
         b.pop('local')
-
-    pedways = extract_pedways(
-        pedway_features, pedway_lines_tm, outlines, shapes, buildings,
-        to_wgs, merc, o_merc, scale,
-    )
+        b.pop('is_bridge', None)
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     keys = ('id', 'name', 'center', 'height', 'levels', 'category', 'positions', 'ao')
@@ -879,6 +1027,10 @@ def main():
     elapsed = time.perf_counter() - t_start
     print(f'Read {total} meshes in the campus box; kept {total - len(dropped)} in {gdb_count} GDB buildings, '
           f'extruded {fb_count} fallback buildings ({len(buildings)} total), dropped {len(dropped)} meshes.')
+    print(f'Stripped {stripped_components} protruding GDB pedway component(s)'
+          + (f': {"; ".join(stripped_buildings)}.' if stripped_buildings else '.'))
+    if cameron_added_tris:
+        print(f'Extruded Cameron Library [way/51060519] missing west pavilion (+{cameron_added_tris} tris).')
     print(f'Suppressed {len(suppressed_bridges)} building=bridge polygon(s) in favor of floating 3D pedways.')
     print(f'Extracted {len(pedways)} elevated pedways (total length {total_pedway_len:.1f} m).')
     print(f'Wrote {triangles} triangles, {OUT.stat().st_size / 1e6:.2f} MB to {OUT.relative_to(ROOT)} in {elapsed:.2f}s.')
