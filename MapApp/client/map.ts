@@ -78,6 +78,8 @@ let stepRows: StepRow[] = [];
 let returnRow: { button: HTMLButtonElement; building: IndoorBuilding; floor: number } | null = null;
 /** The 3D view, created (and three.js downloaded) on the first switch to 3D. */
 let view3d: Map3d | null = null;
+/** The building outlines and pedways, for the 3D view to cross-fade with its buildings. */
+let outlines3d: GeoJSON.FeatureCollection | null = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -234,6 +236,11 @@ fetch('/map.geojson')
     .then((data: GeoJSON.FeatureCollection) => {
         indoorBuildings.forEach(building => building.setFootprints(data.features));
         const mapped = new Set(indoorBuildings.map(building => building.buildingName));
+        outlines3d = { type: 'FeatureCollection', features: data.features.flatMap(feature => {
+            const kind = isBuildingOutline(feature) ? 'building' : isPedway(feature) ? 'pedway' : null;
+            return kind ? [{ ...feature, properties: { kind, mapped: mapped.has(feature.properties?.name) } }] : [];
+        }) };
+        view3d?.setOutlines(outlines3d);
         // Only buildings, pedways and entrances are drawn; raw road and path
         // geometry would just be noise on top of the basemap.
         const buildings: L.GeoJSON = L.geoJSON(data, {
@@ -699,7 +706,7 @@ function updateToggle(on: boolean): void {
 
 async function load3d(): Promise<Map3d> {
     const { createMap3d } = await import('./map3d.mjs');
-    return createMap3d({
+    const view = createMap3d({
         container: el('map3d'),
         campusBounds: { west: centerLimit.getWest(), south: centerLimit.getSouth(), east: centerLimit.getEast(), north: centerLimit.getNorth() },
         indoorNames: indoorBuildings.map(building => building.buildingName),
@@ -709,6 +716,8 @@ async function load3d(): Promise<Map3d> {
         // Floor plans are 2D-only, so ground clicks are plain campus points.
         onSelectPoint: at => selectPoint({ lat: at.lat, lon: at.lng })
     });
+    if (outlines3d) view.setOutlines(outlines3d);
+    return view;
 }
 
 /** Leaflet only shows zooms on its 0.25 snap grid within its zoom limits. */

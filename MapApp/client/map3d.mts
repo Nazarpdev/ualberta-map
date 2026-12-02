@@ -40,6 +40,9 @@ export interface Map3d {
     setRoute(lines: [number, number][][]): void;
     setMarkers(start: LatLon | null, end: LatLon | null): void;
     setHighlights(targets: { start?: HighlightTarget | null; end?: HighlightTarget | null }): void;
+    /** The 2D map's building outlines and pedways (features tagged `kind` and
+     *  `mapped`), drawn on the ground and cross-faded with the 3D buildings. */
+    setOutlines(outlines: GeoJSON.FeatureCollection): void;
     flyToPoint(point: LatLon): void;
     flyToBounds(points: [number, number][], padding: Padding, maxZoom?: number): void;
 }
@@ -171,7 +174,19 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (material.transparent !== transparent) { material.transparent = transparent; material.needsUpdate = true; }
             material.opacity = opacity;
         }
+        applyOutlineOpacity();
         map.triggerRepaint();
+    }
+
+    // --- 2D outlines, shown as the buildings fade -----------------------
+    // Same look as the Leaflet layers in map.ts, so the hand-over is seamless.
+    let outlineData: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+    function applyOutlineOpacity(): void {
+        if (!loaded) return;
+        const shown = 1 - opacity;
+        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', shown, ['case', ['get', 'mapped'], 0.22, 0.35]]);
+        map.setPaintProperty('outlines3d-line', 'line-opacity', shown);
+        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * shown);
     }
     let fadeAnimation: { frame: number; finish: () => void } | null = null;
     /** Animate `opacity` to `to`; resolves when done or when another animation replaces it. */
@@ -291,6 +306,15 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (item.type === 'fill-extrusion') map.setLayoutProperty(item.id, 'visibility', 'none');
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint) map.setPaintProperty(item.id, 'fill-translate', [0, 0]);
         }
+        map.addSource('outlines3d', { type: 'geojson', data: outlineData });
+        const building = ['==', ['get', 'kind'], 'building'] as maplibregl.FilterSpecification;
+        map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
+            paint: { 'fill-color': '#edf2ef' } }, firstSymbol);
+        map.addLayer({ id: 'outlines3d-line', type: 'line', source: 'outlines3d', filter: building,
+            paint: { 'line-color': ['case', ['get', 'mapped'], '#2c7a56', '#b2c2ba'], 'line-width': ['case', ['get', 'mapped'], 1.6, 1.1] } }, firstSymbol);
+        map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'],
+            paint: { 'line-color': '#2d7a5b', 'line-width': 2.5, 'line-dasharray': [1.6, 2] } }, firstSymbol);
+        applyOutlineOpacity();
         map.addSource('route3d', { type: 'geojson', data: routeData });
         const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round' } } as const;
         // The route sits on the ground below the buildings, so walls hide it naturally...
@@ -369,6 +393,10 @@ export function createMap3d(options: Map3dOptions): Map3d {
             }
             container.hidden = true;
             container.style.transition = container.style.opacity = container.style.pointerEvents = '';
+        },
+        setOutlines(outlines) {
+            outlineData = outlines;
+            if (loaded) (map.getSource('outlines3d') as GeoJSONSource | undefined)?.setData(outlineData);
         },
         setRoute(lines) {
             routeData = routeGeoJSON(lines);
