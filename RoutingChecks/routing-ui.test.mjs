@@ -27,7 +27,7 @@ for (const withSub of [true, false]) {
         };
         const map = {
             setView() { return this; }, zoomControl: { setPosition() {} },
-            createPane() {}, getPane: () => ({ style: {} }),
+            createPane: () => ({ style: {} }), getPane: () => ({ style: {} }),
             on(events, callback) { for (const event of events.split(' ')) mapEvents.set(event, callback); },
             getZoom: () => 16, getBounds: () => ({ intersects: () => true }),
             fitBounds() {}, removeLayer() {}
@@ -44,7 +44,8 @@ for (const withSub of [true, false]) {
                 map: () => map, layerGroup: layer, tileLayer: layer, svg: () => ({}),
                 latLngBounds: () => ({ pad() { return this; } }), divIcon: () => ({}), geoJSON: layer,
                 marker: layer, polyline: layer, polygon: layer,
-                latLng: (lat, lng) => ({ lat, lng }), point: (x, y) => ({ x, y })
+                latLng: (lat, lng) => ({ lat, lng }), point: (x, y) => ({ x, y }),
+                Control: class { addTo() { return this; } }, DomEvent: { disableClickPropagation() {} }
             };
             globalThis.fetch = async (url, options) => {
                 if (url === '/indoor/sub/map.json') return { ok: withSub, json: async () => subData };

@@ -4,6 +4,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import {
     clampCenter, decodeFloat32, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON, toPadding
 } from '../MapApp/wwwroot/map3d-data.mjs';
+import {
+    applyMaplibreFilters, buildPoiFilter, defaultLabelFilters, entranceLabel, entrancesGeoJSON, LABEL_FILTERS
+} from '../MapApp/wwwroot/label-filters.mjs';
 
 const encode = values => Buffer.from(new Float32Array(values).buffer).toString('base64');
 // Same bounds as the 2D map's centre clamp (centerLimit padded by 20%).
@@ -85,4 +88,98 @@ test('campus building data is sane', { skip: !existsSync(dataUrl) && 'campus-bui
     const names = new Set(buildings.map(building => normalizeName(building.name)));
     for (const name of ["Students' Union Building", 'Computing Science Centre', 'University Commons'])
         assert.ok(names.has(normalizeName(name)), `${name} has a 3D mesh`);
+});
+
+test('entrancesGeoJSON and entranceLabel filter and format entrances', () => {
+    const point = (props, coords = [-113.525, 53.526]) => ({
+        type: 'Feature', properties: props, geometry: { type: 'Point', coordinates: coords }
+    });
+    const features = [
+        point({ entrance: 'yes' }),
+        point({ entrance: 'main' }),
+        point({ entrance: 'staircase' }),
+        point({ entrance: 'yes', name: 'North Doors' }),
+        point({ entrance: 'no' }),
+        point({}),
+        { type: 'Feature', properties: { entrance: 'yes' }, geometry: { type: 'Polygon', coordinates: [] } }
+    ];
+    assert.equal(entranceLabel(features[0]), 'Entrance');
+    assert.equal(entranceLabel(features[1]), 'Main entrance');
+    assert.equal(entranceLabel(features[2]), 'Staircase entrance');
+    assert.equal(entranceLabel(features[3]), 'North Doors');
+
+    const collection = entrancesGeoJSON(features);
+    assert.equal(collection.type, 'FeatureCollection');
+    assert.deepEqual(collection.features.map(f => f.properties.label), [
+        'Entrance', 'Main entrance', 'Staircase entrance', 'North Doors'
+    ]);
+});
+
+test('buildPoiFilter preserves base filter or wraps with class exclusion', () => {
+    const base = ['all', ['==', '$type', 'Point']];
+    assert.equal(buildPoiFilter(base, []), base);
+    assert.equal(buildPoiFilter(undefined, []), undefined);
+    assert.deepEqual(buildPoiFilter(base, ['parking', 'toilets']), [
+        'all', base, ['match', ['get', 'class'], ['parking', 'toilets'], false, true]
+    ]);
+    assert.deepEqual(buildPoiFilter(undefined, ['toilets']), [
+        'match', ['get', 'class'], ['toilets'], false, true
+    ]);
+});
+
+test('applyMaplibreFilters toggles POI, transit and street layers and restores base filters', () => {
+    const layers = [
+        { id: 'poi_r1', type: 'symbol', 'source-layer': 'poi', filter: ['==', ['get', 'rank'], 1] },
+        { id: 'poi_r7', type: 'symbol', 'source-layer': 'poi', filter: ['==', ['get', 'rank'], 7] },
+        { id: 'poi_r20', type: 'symbol', 'source-layer': 'poi', filter: undefined },
+        { id: 'poi_transit', type: 'symbol', 'source-layer': 'poi' },
+        { id: 'road_label', type: 'symbol', 'source-layer': 'transportation_name' },
+        { id: 'place_city', type: 'symbol', 'source-layer': 'place' },
+        { id: 'water_label', type: 'symbol', 'source-layer': 'water_name' },
+        { id: 'road_line', type: 'line', 'source-layer': 'transportation' }
+    ];
+    const byId = new Map(layers.map(l => [l.id, l]));
+    const filters = new Map(layers.map(l => [l.id, l.filter]));
+    const visibility = new Map();
+    const fakeMap = {
+        getStyle: () => ({ layers }),
+        getLayer: id => byId.get(id),
+        getFilter: id => filters.get(id),
+        setFilter: (id, filter) => filters.set(id, filter),
+        setLayoutProperty: (id, name, value) => { if (name === 'visibility') visibility.set(id, value); }
+    };
+    const baseFilters = new Map();
+
+    // Hide parking, washrooms, transit and streets.
+    const state = { ...defaultLabelFilters(), parking: false, washrooms: false, transit: false, streets: false };
+    applyMaplibreFilters(fakeMap, state, baseFilters);
+
+    const hidden = ['parking', 'bicycle_parking', 'toilets', 'bus', 'rail', 'railway', 'airport'];
+    assert.equal(visibility.get('poi_r1'), 'visible');
+    assert.deepEqual(filters.get('poi_r1'), buildPoiFilter(['==', ['get', 'rank'], 1], hidden));
+    assert.deepEqual(filters.get('poi_r20'), buildPoiFilter(undefined, hidden));
+    assert.equal(visibility.get('poi_transit'), 'none');
+    assert.equal(visibility.get('road_label'), 'none');
+    assert.equal(visibility.get('place_city'), 'none');
+    assert.equal(visibility.get('water_label'), 'none');
+    assert.equal(visibility.has('road_line'), false);
+
+    // Restore everything on -> original base filters and visible layers.
+    applyMaplibreFilters(fakeMap, defaultLabelFilters(), baseFilters);
+    assert.deepEqual(filters.get('poi_r1'), ['==', ['get', 'rank'], 1]);
+    assert.deepEqual(filters.get('poi_r7'), ['==', ['get', 'rank'], 7]);
+    assert.equal(filters.get('poi_r20'), undefined);
+    assert.equal(visibility.get('poi_transit'), 'visible');
+    assert.equal(visibility.get('road_label'), 'visible');
+    assert.equal(visibility.get('place_city'), 'visible');
+    assert.equal(visibility.get('water_label'), 'visible');
+
+    // Turn off all POI categories -> POI layers hidden completely.
+    const noPoi = defaultLabelFilters();
+    for (const def of LABEL_FILTERS) if (def.poiClasses) noPoi[def.id] = false;
+    applyMaplibreFilters(fakeMap, noPoi, baseFilters);
+    assert.equal(visibility.get('poi_r1'), 'none');
+    assert.equal(visibility.get('poi_r7'), 'none');
+    assert.equal(visibility.get('poi_r20'), 'none');
+    assert.equal(visibility.get('poi_transit'), 'none');
 });

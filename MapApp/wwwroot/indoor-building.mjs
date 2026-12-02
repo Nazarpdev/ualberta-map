@@ -1,5 +1,7 @@
 import { IndoorRouter, floorSegments } from './indoor-router.mjs';
 import { createSubPlan } from './sub-plan.mjs';
+import { glideDuration } from './glide.mjs';
+import { badgeHtml, OVERLAY_STYLES } from './poi-icons.mjs';
 import { requestCampusRoute } from './route-client.mjs';
 export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
     const { key, dataUrl, panel, panes, titlePrefix, avoidSub } = opts;
@@ -15,12 +17,10 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
     if (window.matchMedia('(max-width: 480px)').matches && details)
         details.open = false;
     const stairs = L.layerGroup();
-    map.createPane(panes.plans);
-    map.getPane(panes.plans).style.zIndex = '410';
-    map.createPane(panes.details);
-    map.getPane(panes.details).style.zIndex = '430';
-    map.createPane(panes.labels);
-    map.getPane(panes.labels).style.zIndex = '440';
+    // On a rotatable map (leaflet-rotate), plans turn with the map; icons and labels stay upright.
+    map.createPane(panes.plans, map.getPane('rotatePane')).style.zIndex = '410';
+    map.createPane(panes.details, map.getPane('norotatePane')).style.zIndex = '430';
+    map.createPane(panes.labels, map.getPane('norotatePane')).style.zIndex = '440';
     for (const name of Object.values(panes)) {
         const pane = map.getPane(name);
         pane.style.transition = 'opacity 260ms cubic-bezier(0.22, 1, 0.36, 1)';
@@ -44,8 +44,8 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             setFloor(node.floor);
         onSelect({ building: key, nodeId: node.id, spaceId: node.spaceId, floor: node.floor, lat: node.lat, lon: node.lon, name: title(node) });
     }
-    const stairsIcon = L.divIcon({ className: 'entrance-icon stair-icon', iconSize: [26, 26], iconAnchor: [13, 13],
-        html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 20h6v-6h6V8h6V3"/></svg>' });
+    const stairsIcon = L.divIcon({ className: 'entrance-icon stair-icon', iconSize: [24, 24], iconAnchor: [12, 12],
+        html: badgeHtml(OVERLAY_STYLES.stairs) });
     const text = (value) => { const span = document.createElement('span'); span.textContent = value; return span; };
     const title = (node) => `${titlePrefix}${node.code ? ` ${node.code}` : ''} · ${node.name}`;
     const floorName = (value) => data.floors.find(f => f.id === value).name;
@@ -160,8 +160,11 @@ export async function createIndoorBuilding(map, opts, onSelect, onFloorChange) {
             return;
         const zoom = target ? Math.max(19.5, map.getZoom?.() ?? 19.5)
             : Math.max(19.25, Math.min(20.25, map.getBoundsZoom ? map.getBoundsZoom(bounds, false, L.point(120, 120)) : 19.5));
-        if (map.flyTo)
-            map.flyTo(center, zoom, { duration: 0.6, easeLinearity: 0.35 });
+        if (map.flyTo) {
+            const size = map.getSize?.();
+            const ms = size && map.latLngToContainerPoint ? glideDuration(map.latLngToContainerPoint(center).distanceTo(size.divideBy(2)), zoom - map.getZoom(), Math.max(size.x, size.y)) : undefined;
+            map.flyTo(center, zoom, ms ? { duration: ms / 1000 } : {});
+        }
         else
             map.setView(center, zoom, { animate: true });
     }

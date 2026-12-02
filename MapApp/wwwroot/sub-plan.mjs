@@ -1,3 +1,6 @@
+// Hand-traced room geometry. Leaflet renders SVG paths, while labels are ordinary
+// upright text at screen resolution; there is no PDF/image layer to rotate.
+import { badgeHtml, OVERLAY_STYLES } from './poi-icons.mjs';
 export const spaceColors = {
     'Student Space': '#dcecd0', Food: '#fbe4ca', Services: '#d8eaf6',
     Businesses: '#d4eadf', Venues: '#f5d9da', Offices: '#e4e8ee', Corridors: '#f7f8f6'
@@ -206,7 +209,9 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
         applyWeights();
     }
     const overlaps = (a, b) => a.left < b.right + 3 && a.right + 3 > b.left && a.top < b.bottom + 3 && a.bottom + 3 > b.top;
-    const layoutKey = (zoom) => `${current.id}@${Math.round(zoom * 4)}`;
+    /** The map's clockwise turn (leaflet-rotate), in degrees: labels stay upright on screen. */
+    const bearing = () => map.getBearing?.() ?? 0;
+    const layoutKey = (zoom) => `${current.id}@${Math.round(zoom * 4)}@${Math.round(bearing() / 3)}`;
     /** Keep markers whose key is unchanged, drop the rest, and add what is new. */
     function reconcile(group, shown, wanted) {
         for (const [space, entry] of shown) {
@@ -235,9 +240,20 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
         lastLayoutKey = layoutKey(zoom);
         const container = map.getContainer(), mapRect = container.getBoundingClientRect();
         const viewCenter = view?.center ?? map.getCenter();
-        // Container pixels in the target view (equal to the current view when idle).
-        const origin = map.project(viewCenter, zoom).subtract(map.getSize().divideBy(2));
-        const layoutPoint = (latlng) => map.project(latlng, zoom).subtract(origin);
+        // Container pixels in the target view (equal to the current view when idle),
+        // turned with the map: labels are laid out upright, as they are drawn.
+        const centerPixel = map.project(viewCenter, zoom), half = map.getSize().divideBy(2);
+        const turn = bearing() * Math.PI / 180, cos = Math.cos(turn), sin = Math.sin(turn);
+        const layoutPoint = (latlng) => {
+            const p = map.project(latlng, zoom).subtract(centerPixel);
+            return L.point(half.x + p.x * cos - p.y * sin, half.y + p.x * sin + p.y * cos);
+        };
+        // An upright w×h label fits a room box turned by the bearing when its own
+        // bounding box, turned back into the room's frame, fits the box.
+        const absCos = Math.abs(cos), absSin = Math.abs(sin);
+        const fitsRoom = (w, h, width, height) => w * absCos + h * absSin <= width - 2 && w * absSin + h * absCos <= height - 2;
+        /** The widest label (at least one line tall) a room box can take. */
+        const widest = (width, height) => Math.min(absCos > 1e-3 ? (width - 13 * absSin) / absCos : Infinity, absSin > 1e-3 ? (height - 13 * absCos) / absSin : Infinity);
         // Other markers are read from the DOM in the current view, then moved to the target view.
         const occupied = [...container.querySelectorAll('.leaflet-marker-icon:not(.sub-room-label):not(.sub-amenity-icon)')]
             .filter(el => Number(getComputedStyle(el).opacity) > 0)
@@ -246,22 +262,27 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
             const p = layoutPoint(map.containerPointToLatLng([(r.left + r.right) / 2 - mapRect.left, (r.top + r.bottom) / 2 - mapRect.top]));
             return { left: p.x - r.width / 2, right: p.x + r.width / 2, top: p.y - r.height / 2, bottom: p.y + r.height / 2 };
         });
+        const filterOn = (id) => document.querySelector?.(`input[data-filter="${id}"]`)?.checked !== false;
         const wantedAmenities = new Map();
         for (const space of currentFloor.spaces.filter(s => s.iconPoint).sort((a, b) => Number(a.icon === 'lift') - Number(b.icon === 'lift'))) {
+            if (space.icon === 'washroom' && !filterOn('washrooms'))
+                continue;
+            if (space.icon === 'pedway' && !filterOn('pedways'))
+                continue;
             const iconCenter = geo(currentFloor.id, space.iconPoint);
             if (!withinBuilding(iconCenter[0], iconCenter[1]))
                 continue;
             const p = layoutPoint(iconCenter);
-            const rect = { left: p.x - 9, right: p.x + 9, top: p.y - 9, bottom: p.y + 9 };
+            const rect = { left: p.x - 10, right: p.x + 10, top: p.y - 10, bottom: p.y + 10 };
             if (occupied.some(other => overlaps(rect, other)))
                 continue;
             occupied.push(rect);
             wantedAmenities.set(space, { key: `${space.icon}|${space.arrow}|${space.name}`, make: () => {
-                    const symbol = document.createElement('span');
-                    symbol.textContent = space.icon === 'washroom' ? 'WC' : space.icon === 'lift' ? '↕' : space.arrow;
-                    symbol.setAttribute('aria-hidden', 'true');
+                    const symbol = space.icon === 'washroom' ? badgeHtml(OVERLAY_STYLES.washroom)
+                        : space.icon === 'lift' ? badgeHtml(OVERLAY_STYLES.lift)
+                            : badgeHtml({ glyph: 'dot', category: 'pedway' }, space.arrow ?? '→');
                     const marker = L.marker(iconCenter, {
-                        pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon}`, html: symbol, iconSize: [18, 18], iconAnchor: [9, 9] }),
+                        pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon}`, html: symbol, iconSize: [20, 20], iconAnchor: [10, 10] }),
                         title: space.name, keyboard: true, bubblingMouseEvents: false
                     }).bindTooltip(text(`${space.name}${space.note ? ` · ${space.note}` : ''}`));
                     select(marker, destination(space));
@@ -284,10 +305,10 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
             if (!space.labelBox)
                 continue;
             const [x0, y0, x1, y1] = space.labelBox;
-            const a = layoutPoint(geo(currentFloor.id, [x0, y0])), b = layoutPoint(geo(currentFloor.id, [x1, y1]));
+            const a = map.project(geo(currentFloor.id, [x0, y0]), zoom), b = map.project(geo(currentFloor.id, [x1, y1]), zoom);
             const width = Math.abs(a.x - b.x), height = Math.abs(a.y - b.y);
             const center = geo(currentFloor.id, [(x0 + x1) / 2, (y0 + y1) / 2]);
-            const w = Math.min(150, Math.floor(width - 4));
+            const w = Math.min(150, Math.floor(widest(width, height) - 4));
             if (!withinBuilding(center[0], center[1]) || w < 22 || height < 13)
                 continue;
             const element = document.createElement('div');
@@ -324,7 +345,7 @@ export function createSubPlan(map, router, onSelect, panes = { plans: 'subPlans'
         container.appendChild(offscreen);
         const measure = (batch) => {
             const sizes = batch.map(c => [Math.ceil(c.element.getBoundingClientRect().height), c.element.scrollWidth]);
-            batch.forEach((c, i) => { c.h = sizes[i][0]; c.fits = c.h <= c.height - 2 && sizes[i][1] <= c.w; });
+            batch.forEach((c, i) => { c.h = sizes[i][0]; c.fits = fitsRoom(c.w, c.h, c.width, c.height) && sizes[i][1] <= c.w; });
         };
         measure(candidates);
         const shortened = candidates.filter(c => !c.fits && c.space.shortLabel);

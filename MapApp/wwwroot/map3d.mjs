@@ -2,6 +2,12 @@
  *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
 import * as THREE from 'three';
 import { clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON } from './map3d-data.mjs';
+import { applyMaplibreFilters, defaultLabelFilters, ENTRANCE_MIN_ZOOM_3D } from './label-filters.mjs';
+import { drawBadge, OVERLAY_STYLES, styleBasemapPois } from './poi-icons.mjs';
+import { attachWheelZoom } from './zoom-gesture.mjs';
+import { attachRotateGesture } from './rotate-gesture.mjs';
+import { createCompass } from './compass.mjs';
+import { glideDuration } from './glide.mjs';
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
 const ROUTE_COLOR = '#1b6b4b';
@@ -28,7 +34,34 @@ export function createMap3d(options) {
         canvasContextAttributes: { antialias: true },
         attributionControl: { compact: true }
     });
-    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+    // The shared mini compass (below) replaces MapLibre's.
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+    // MapLibre zooms a trackpad pinch (ctrl+wheel) like a two-finger scroll, far
+    // slower than the 2D map and without a throw. Take pinches over with the 2D
+    // map's gesture and rate; plain scrolling stays with MapLibre.
+    const pinchZoom = options.pinchZoomRate ? attachWheelZoom(container, {
+        getZoom: () => map.getZoom(),
+        zoomRange: () => [MIN_ZOOM, MAX_ZOOM],
+        apply: (zoom, x, y) => { map.zoomTo(zoom, { around: map.unproject([x, y]), duration: 0 }); }
+    }, { pinch: options.pinchZoomRate }) : null;
+    // A two-finger twist (Safari) or circling scroll turns the camera, as in 2D.
+    const rotate = attachRotateGesture(container, {
+        getBearing: () => map.getBearing(),
+        setBearing: bearing => { map.setBearing(bearing); },
+        getZoom: () => map.getZoom(),
+        setZoom: zoom => { map.setZoom(zoom); },
+        // Drop the scroll zoom still easing towards where the circle's start took it.
+        stopZoom: () => map.scrollZoom.reset?.(),
+        start: () => { map.stop(); }
+    });
+    const compass = createCompass('maplibregl-ctrl maplibregl-ctrl-group', () => {
+        rotate.stop();
+        map.easeTo({ bearing: 0, duration: 400, animate: motion() });
+    });
+    // Bottom corners stack upwards: above the zoom buttons.
+    map.addControl({ onAdd: () => compass.element, onRemove: () => compass.element.remove() }, 'bottom-right');
+    map.on('rotate', () => compass.setBearing(map.getBearing()));
+    compass.setBearing(map.getBearing());
     // Same rule as Leaflet: clamp the centre (not the viewport) so zoom limits still apply.
     map.on('moveend', () => {
         const center = map.getCenter().toArray();
@@ -37,6 +70,14 @@ export function createMap3d(options) {
             map.jumpTo({ center: clamped });
     });
     const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    /** flyTo, with a floor on the duration of short hops (see glide.mts). */
+    const glide = (camera) => {
+        const canvas = map.getCanvas();
+        const viewport = Math.max(canvas.clientWidth, canvas.clientHeight);
+        const from = map.project(map.getCenter()), to = map.project(camera.center ? maplibregl.LngLat.convert(camera.center) : map.getCenter());
+        const duration = glideDuration(Math.hypot(to.x - from.x, to.y - from.y), camera.zoom - map.getZoom(), viewport);
+        map.flyTo({ ...camera, ...(duration ? { duration } : {}), animate: motion() });
+    };
     // --- three.js scene -------------------------------------------------
     const scene = new THREE.Scene();
     const camera = new THREE.Camera();
@@ -150,14 +191,12 @@ export function createMap3d(options) {
             }
             material.opacity = opacity;
         }
-        applyOutlineOpacity();
+        applyFlatOpacity();
         map.triggerRepaint();
     }
-    // --- 2D outlines, shown as the buildings fade -----------------------
-    // Same look as the Leaflet layers in map.ts, so the hand-over is seamless.
-    let outlineData = { type: 'FeatureCollection', features: [] };
+    // --- 2D look, restored as the buildings fade -----------------------
     /** Basemap fills with a fake-3D offset (`building-top`): the 2D map draws it,
-     *  the 3D view (real buildings) doesn't, so it fades with the 2D outlines. */
+     *  the 3D view (real buildings) doesn't, so the offset fades in with the 2D look. */
     const translated = [];
     /** Scale every [x, y] offset in a fill-translate value or expression by `k`. */
     const scaleOffsets = (value, k) => {
@@ -169,13 +208,10 @@ export function createMap3d(options) {
             return ['literal', scaleOffsets(value[1], k)];
         return value.map(item => scaleOffsets(item, k));
     };
-    function applyOutlineOpacity() {
+    function applyFlatOpacity() {
         if (!loaded)
             return;
         const flat = 1 - opacity;
-        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
-        map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
-        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
         for (const { id, value } of translated)
             map.setPaintProperty(id, 'fill-translate', scaleOffsets(value, flat));
     }
@@ -256,8 +292,26 @@ export function createMap3d(options) {
     tip.className = 'map3d-tip';
     tip.hidden = true;
     container.appendChild(tip);
+    const showTip = (text, point) => {
+        tip.textContent = text;
+        tip.style.transform = `translate(${Math.round(point.x)}px, ${Math.round(point.y) - 14}px) translate(-50%, -100%)`;
+        tip.hidden = false;
+    };
     let pending = null;
     const hover = (event) => {
+        if (event && loaded && labelFilters.entrances && map.getLayer('entrances3d')) {
+            const entrance = map.queryRenderedFeatures(event.point, { layers: ['entrances3d'] })[0];
+            const label = entrance?.properties?.label;
+            if (typeof label === 'string' && label) {
+                if (hovered) {
+                    hovered = null;
+                    applyColours();
+                }
+                map.getCanvas().style.cursor = 'pointer';
+                showTip(label, event.point);
+                return;
+            }
+        }
         const hit = event ? pick(event.point) : null;
         const building = hit?.building.data.name ? hit.building : null;
         if (building !== hovered) {
@@ -269,9 +323,7 @@ export function createMap3d(options) {
             tip.hidden = true;
             return;
         }
-        tip.textContent = building.indoor ? `${building.data.name} · Indoor map` : building.data.name;
-        tip.style.transform = `translate(${Math.round(event.point.x)}px, ${Math.round(event.point.y) - 14}px) translate(-50%, -100%)`;
-        tip.hidden = false;
+        showTip(building.indoor ? `${building.data.name} · Indoor map` : building.data.name, event.point);
     };
     map.on('mousemove', event => {
         if (!pending)
@@ -291,11 +343,29 @@ export function createMap3d(options) {
         }
         options.onSelectPoint({ lat: event.lngLat.lat, lng: event.lngLat.lng });
     });
-    // --- style, route and markers --------------------------------------
+    // --- style, route, entrances and markers ---------------------------
     let routeData = routeGeoJSON([]);
+    let entranceData = { type: 'FeatureCollection', features: [] };
+    let labelFilters = defaultLabelFilters();
+    const baseFilters = new Map();
     let loaded = false;
+    const registerEntranceImage = () => {
+        if (map.hasImage('campus-entrance'))
+            return;
+        const pixelRatio = Math.max(2, Math.ceil(window.devicePixelRatio || 1));
+        map.addImage('campus-entrance', drawBadge(OVERLAY_STYLES.entrance, 22, pixelRatio), { pixelRatio });
+    };
+    function applyFilters() {
+        if (!loaded)
+            return;
+        applyMaplibreFilters(map, labelFilters, baseFilters);
+        if (map.getLayer('entrances3d'))
+            map.setLayoutProperty('entrances3d', 'visibility', labelFilters.entrances ? 'visible' : 'none');
+    }
     map.on('load', () => {
         loaded = true;
+        registerEntranceImage();
+        styleBasemapPois(map);
         const style = map.getStyle();
         const firstSymbol = style.layers.find(item => item.type === 'symbol')?.id;
         for (const item of style.layers) {
@@ -308,26 +378,21 @@ export function createMap3d(options) {
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint)
                 translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
-        map.addSource('outlines3d', { type: 'geojson', data: outlineData });
-        const building = ['==', ['get', 'kind'], 'building'];
-        map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
-            paint: { 'fill-color': '#edf2ef' } }, firstSymbol);
-        const round = { 'line-join': 'round', 'line-cap': 'round' };
-        map.addLayer({ id: 'outlines3d-line', type: 'line', source: 'outlines3d', filter: building, layout: round,
-            paint: { 'line-color': ['case', ['get', 'mapped'], '#2c7a56', '#b2c2ba'], 'line-width': ['case', ['get', 'mapped'], 1.6, 1.1] } }, firstSymbol);
-        map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'], layout: round,
-            paint: { 'line-color': '#2d7a5b', 'line-width': 2.5, 'line-dasharray': [1.6, 2] } }, firstSymbol);
-        applyOutlineOpacity();
+        applyFlatOpacity();
         map.addSource('route3d', { type: 'geojson', data: routeData });
         const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round' } };
         // The route sits on the ground below the buildings, so walls hide it naturally...
         map.addLayer({ ...line, id: 'route3d-casing', paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.92 } }, firstSymbol);
         map.addLayer({ ...line, id: 'route3d-line', paint: { 'line-color': ROUTE_COLOR, 'line-width': 5 } }, firstSymbol);
         map.addLayer(layer, firstSymbol);
+        map.addSource('entrances3d', { type: 'geojson', data: entranceData });
+        map.addLayer({ id: 'entrances3d', type: 'symbol', source: 'entrances3d', minzoom: ENTRANCE_MIN_ZOOM_3D,
+            layout: { 'icon-image': 'campus-entrance', 'icon-allow-overlap': true, 'icon-ignore-placement': true } }, firstSymbol);
         // ...and a faint dashed copy above everything shows the parts that run
         // indoors or behind a building (MapLibre draws layers above 3D ones without depth).
         map.addLayer({ ...line, id: 'route3d-hidden', layout: { 'line-join': 'round', 'line-cap': 'butt' },
             paint: { 'line-color': ROUTE_COLOR, 'line-width': 3, 'line-opacity': 0.55, 'line-dasharray': [1.2, 1.4] } });
+        applyFilters();
     });
     fetch(options.dataUrl ?? DATA_URL)
         .then(response => {
@@ -371,29 +436,32 @@ export function createMap3d(options) {
             shown = true;
             resetContainer();
             const { center, zoom } = leafletToMaplibre(view);
-            map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
+            map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: view.bearing ?? 0 });
             setOpacity(0);
             map.easeTo({ pitch: PITCH, duration: ENTER_MS, easing: ease, animate: motion() });
             void animateOpacity(1, ENTER_MS);
         },
         flatten(snapZoom = zoom => zoom) {
             settleLeave?.(true);
+            pinchZoom?.stop(); // a throw would fight the flattening camera
+            rotate.stop();
             map.stop();
             hover(null);
             container.style.pointerEvents = 'none';
             returnTo = { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+            // The 2D map turns too, so the bearing stays: only the tilt goes.
             const current = () => {
                 const view = maplibreToLeaflet({ center: clampCenter(map.getCenter().toArray(), campusBounds), zoom: map.getZoom() });
-                return { ...view, zoom: snapZoom(view.zoom) };
+                return { ...view, zoom: snapZoom(view.zoom), bearing: map.getBearing() };
             };
             const target = current();
             const { center, zoom } = leafletToMaplibre(target);
             if (!motion()) {
-                map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
+                map.jumpTo({ center, zoom, pitch: 0 });
                 setOpacity(0);
                 return Promise.resolve(target);
             }
-            const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
+            const flat = map.getPitch() < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
             // Part-way into 3D (an interrupted tilt-in), the way back is shorter.
             const duration = Math.max(250, (flat ? FADE_OUT_MS : FLATTEN_MS) * opacity);
             return new Promise(resolve => {
@@ -414,11 +482,12 @@ export function createMap3d(options) {
                 }
                 void animateOpacity(0, duration);
                 map.once('moveend', onEnd);
-                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration, easing: ease });
+                map.easeTo({ center, zoom, pitch: 0, duration, easing: ease });
             });
         },
         async hide(fade = false) {
             settleLeave?.(true);
+            rotate.stop();
             map.stop();
             hover(null);
             container.style.pointerEvents = 'none'; // the 2D map underneath takes input right away
@@ -455,10 +524,15 @@ export function createMap3d(options) {
             returnTo = null;
             void animateOpacity(1, duration);
         },
-        setOutlines(outlines) {
-            outlineData = outlines;
+        setEntrances(entrances) {
+            entranceData = entrances;
             if (loaded)
-                map.getSource('outlines3d')?.setData(outlineData);
+                map.getSource('entrances3d')?.setData(entranceData);
+        },
+        setLabelFilters(filters) {
+            labelFilters = { ...filters };
+            if (loaded)
+                applyFilters();
         },
         setRoute(lines) {
             routeData = routeGeoJSON(lines);
@@ -478,9 +552,9 @@ export function createMap3d(options) {
             applyColours();
         },
         flyToPoint(point) {
-            map.flyTo({
+            glide({
                 center: [point.lon, point.lat], zoom: Math.max(map.getZoom(), 17.5),
-                pitch: Math.max(map.getPitch(), 50), bearing: map.getBearing(), animate: motion()
+                pitch: Math.max(map.getPitch(), 50), bearing: map.getBearing()
             });
         },
         flyToBounds(points, padding, maxZoom = 18.5) {
@@ -494,7 +568,7 @@ export function createMap3d(options) {
             if (!camera)
                 return;
             // cameraForBounds fits a flat view; tilted, the near half grows, so back off.
-            map.flyTo({ ...camera, zoom: Math.min((camera.zoom ?? map.getZoom()) - 0.8, maxZoom), pitch: 45, bearing, animate: motion() });
+            glide({ ...camera, zoom: Math.min((camera.zoom ?? map.getZoom()) - 0.8, maxZoom), pitch: 45, bearing });
         }
     };
 }

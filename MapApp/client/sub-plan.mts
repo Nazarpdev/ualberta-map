@@ -1,5 +1,6 @@
 // Hand-traced room geometry. Leaflet renders SVG paths, while labels are ordinary
 // upright text at screen resolution; there is no PDF/image layer to rotate.
+import { badgeHtml, OVERLAY_STYLES } from './poi-icons.mjs';
 import type { IndoorFloor, IndoorRouter, IndoorSpace, XY } from './indoor-router.mjs';
 
 export const spaceColors: Record<string, string> = {
@@ -29,6 +30,7 @@ export interface SubPlan {
 interface LabelEntry { marker: L.Marker; key: string }
 interface WantedMarker { key: string; make(): L.Marker }
 interface LabelCandidate {
+    /** The room's label box in unrotated pixels; `w` is the label width tried in it. */
     space: IndoorSpace; width: number; height: number; w: number; center: [number, number];
     element: HTMLDivElement; h: number; fits: boolean;
 }
@@ -222,7 +224,9 @@ export function createSubPlan(
 
 
     const overlaps = (a: Rect, b: Rect) => a.left < b.right + 3 && a.right + 3 > b.left && a.top < b.bottom + 3 && a.bottom + 3 > b.top;
-    const layoutKey = (zoom: number) => `${(current as IndoorFloor).id}@${Math.round(zoom * 4)}`;
+    /** The map's clockwise turn (leaflet-rotate), in degrees: labels stay upright on screen. */
+    const bearing = () => map.getBearing?.() ?? 0;
+    const layoutKey = (zoom: number) => `${(current as IndoorFloor).id}@${Math.round(zoom * 4)}@${Math.round(bearing() / 3)}`;
     /** Keep markers whose key is unchanged, drop the rest, and add what is new. */
     function reconcile(group: L.LayerGroup, shown: Map<IndoorSpace, LabelEntry>, wanted: Map<IndoorSpace, WantedMarker>): L.Marker[] {
         for (const [space, entry] of shown) {
@@ -246,9 +250,22 @@ export function createSubPlan(
         lastLayoutKey = layoutKey(zoom);
         const container = map.getContainer(), mapRect = container.getBoundingClientRect();
         const viewCenter = view?.center ?? map.getCenter();
-        // Container pixels in the target view (equal to the current view when idle).
-        const origin = map.project(viewCenter, zoom).subtract(map.getSize().divideBy(2));
-        const layoutPoint = (latlng: L.LatLngExpression) => map.project(latlng, zoom).subtract(origin);
+        // Container pixels in the target view (equal to the current view when idle),
+        // turned with the map: labels are laid out upright, as they are drawn.
+        const centerPixel = map.project(viewCenter, zoom), half = map.getSize().divideBy(2);
+        const turn = bearing() * Math.PI / 180, cos = Math.cos(turn), sin = Math.sin(turn);
+        const layoutPoint = (latlng: L.LatLngExpression) => {
+            const p = map.project(latlng, zoom).subtract(centerPixel);
+            return L.point(half.x + p.x * cos - p.y * sin, half.y + p.x * sin + p.y * cos);
+        };
+        // An upright w×h label fits a room box turned by the bearing when its own
+        // bounding box, turned back into the room's frame, fits the box.
+        const absCos = Math.abs(cos), absSin = Math.abs(sin);
+        const fitsRoom = (w: number, h: number, width: number, height: number) =>
+            w * absCos + h * absSin <= width - 2 && w * absSin + h * absCos <= height - 2;
+        /** The widest label (at least one line tall) a room box can take. */
+        const widest = (width: number, height: number) =>
+            Math.min(absCos > 1e-3 ? (width - 13 * absSin) / absCos : Infinity, absSin > 1e-3 ? (height - 13 * absCos) / absSin : Infinity);
         // Other markers are read from the DOM in the current view, then moved to the target view.
         const occupied: Rect[] = [...container.querySelectorAll<HTMLElement>('.leaflet-marker-icon:not(.sub-room-label):not(.sub-amenity-icon)')]
             .filter(el => Number(getComputedStyle(el).opacity) > 0)
@@ -257,20 +274,23 @@ export function createSubPlan(
                 const p = layoutPoint(map.containerPointToLatLng([(r.left + r.right) / 2 - mapRect.left, (r.top + r.bottom) / 2 - mapRect.top]));
                 return { left: p.x - r.width / 2, right: p.x + r.width / 2, top: p.y - r.height / 2, bottom: p.y + r.height / 2 };
             });
+        const filterOn = (id: string) => document.querySelector?.<HTMLInputElement>(`input[data-filter="${id}"]`)?.checked !== false;
         const wantedAmenities = new Map<IndoorSpace, WantedMarker>();
         for (const space of currentFloor.spaces.filter(s => s.iconPoint).sort((a, b) => Number(a.icon === 'lift') - Number(b.icon === 'lift'))) {
+            if (space.icon === 'washroom' && !filterOn('washrooms')) continue;
+            if (space.icon === 'pedway' && !filterOn('pedways')) continue;
             const iconCenter = geo(currentFloor.id, space.iconPoint as XY);
             if (!withinBuilding(iconCenter[0], iconCenter[1])) continue;
             const p = layoutPoint(iconCenter);
-            const rect = { left: p.x - 9, right: p.x + 9, top: p.y - 9, bottom: p.y + 9 };
+            const rect = { left: p.x - 10, right: p.x + 10, top: p.y - 10, bottom: p.y + 10 };
             if (occupied.some(other => overlaps(rect, other))) continue;
             occupied.push(rect);
             wantedAmenities.set(space, { key: `${space.icon}|${space.arrow}|${space.name}`, make: () => {
-                const symbol = document.createElement('span');
-                symbol.textContent = space.icon === 'washroom' ? 'WC' : space.icon === 'lift' ? '↕' : space.arrow as string;
-                symbol.setAttribute('aria-hidden', 'true');
+                const symbol = space.icon === 'washroom' ? badgeHtml(OVERLAY_STYLES.washroom)
+                    : space.icon === 'lift' ? badgeHtml(OVERLAY_STYLES.lift)
+                    : badgeHtml({ glyph: 'dot', category: 'pedway' }, space.arrow ?? '→');
                 const marker = L.marker(iconCenter, {
-                    pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon as string}`, html: symbol, iconSize: [18, 18], iconAnchor: [9, 9] }),
+                    pane: panes.details, icon: L.divIcon({ className: `sub-amenity-icon sub-${space.icon as string}`, html: symbol, iconSize: [20, 20], iconAnchor: [10, 10] }),
                     title: space.name, keyboard: true, bubblingMouseEvents: false
                 }).bindTooltip(text(`${space.name}${space.note ? ` · ${space.note}` : ''}`));
                 select(marker, destination(space));
@@ -290,10 +310,10 @@ export function createSubPlan(
         for (const space of currentFloor.spaces) {
             if (!space.labelBox) continue;
             const [x0, y0, x1, y1] = space.labelBox;
-            const a = layoutPoint(geo(currentFloor.id, [x0, y0])), b = layoutPoint(geo(currentFloor.id, [x1, y1]));
+            const a = map.project(geo(currentFloor.id, [x0, y0]), zoom), b = map.project(geo(currentFloor.id, [x1, y1]), zoom);
             const width = Math.abs(a.x - b.x), height = Math.abs(a.y - b.y);
             const center = geo(currentFloor.id, [(x0 + x1) / 2, (y0 + y1) / 2]);
-            const w = Math.min(150, Math.floor(width - 4));
+            const w = Math.min(150, Math.floor(widest(width, height) - 4));
             if (!withinBuilding(center[0], center[1]) || w < 22 || height < 13) continue;
             const element = document.createElement('div');
             element.className = 'sub-label-content';
@@ -321,7 +341,7 @@ export function createSubPlan(
         container.appendChild(offscreen);
         const measure = (batch: LabelCandidate[]) => {
             const sizes = batch.map(c => [Math.ceil(c.element.getBoundingClientRect().height), c.element.scrollWidth]);
-            batch.forEach((c, i) => { c.h = sizes[i][0]; c.fits = c.h <= c.height - 2 && sizes[i][1] <= c.w; });
+            batch.forEach((c, i) => { c.h = sizes[i][0]; c.fits = fitsRoom(c.w, c.h, c.width, c.height) && sizes[i][1] <= c.w; });
         };
         measure(candidates);
         const shortened = candidates.filter(c => !c.fits && c.space.shortLabel);

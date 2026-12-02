@@ -2,8 +2,9 @@ import type * as GeoJSON from 'geojson';
 /** Pure helpers for the 3D view: data decoding, validation and view conversion.
  *  Kept free of three.js, MapLibre and the DOM so node tests can import it. */
 
-/** A Leaflet-style view: centre plus Leaflet zoom (256 px tiles). */
-export interface LeafletView { lat: number; lng: number; zoom: number }
+/** A Leaflet-style view: centre plus Leaflet zoom (256 px tiles), and the
+ *  bearing in MapLibre's sense (the direction the top of the screen faces). */
+export interface LeafletView { lat: number; lng: number; zoom: number; bearing?: number }
 /** A MapLibre camera centre ([lng, lat]) plus MapLibre zoom (512 px tiles). */
 export interface MaplibreView { center: [number, number]; zoom: number }
 export interface Bounds { west: number; south: number; east: number; north: number }

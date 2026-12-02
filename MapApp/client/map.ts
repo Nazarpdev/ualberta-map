@@ -7,6 +7,17 @@ import type { IndoorBuilding, IndoorOption, RouteResult, RouteSegment, RouteTran
 import type * as GeoJSON from 'geojson';
 import { toPadding } from './map3d-data.mjs';
 import type { Map3d } from './map3d.mjs';
+import {
+    applyMaplibreFilters, defaultLabelFilters, ENTRANCE_MIN_ZOOM_2D,
+    entranceLabel, entrancesGeoJSON, isEntranceFeature
+} from './label-filters.mjs';
+import type { FilterableMaplibreMap, LabelFilterId, LabelFilterState } from './label-filters.mjs';
+import { attachWheelZoom } from './zoom-gesture.mjs';
+import { attachRotateGesture } from './rotate-gesture.mjs';
+import { createCompass } from './compass.mjs';
+import { glideDuration } from './glide.mjs';
+import { badgeHtml, OVERLAY_STYLES, styleBasemapPois } from './poi-icons.mjs';
+import type { StylableMaplibreMap } from './poi-icons.mjs';
 
 const centerLimit = L.latLngBounds(
     [53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
@@ -20,11 +31,49 @@ const labelFor = (value: string): HTMLSpanElement => {
     return span;
 };
 
+// leaflet-rotate redraws every vector path (campus outlines, floor plans,
+// routes) on each frame of a turn, which makes turning choppy. The paths sit in
+// the turning pane already, so only the drawn area matters: redraw only once the
+// view leaves it, at most every 100 ms. Leaflet redraws fully at moveend anyway.
+type TurningRenderer = {
+    _map?: { _getPaddedPixelBounds?(padding: number): L.Bounds };
+    _bounds?: L.Bounds;
+    _update(): void;
+    _onTurn?: () => void;
+    getEvents(): Record<string, unknown>;
+};
+const RendererClass = (L as unknown as { Renderer?: { prototype: TurningRenderer } }).Renderer;
+if (RendererClass) {
+    const getEvents = RendererClass.prototype.getEvents;
+    RendererClass.prototype.getEvents = function (this: TurningRenderer) {
+        const events = getEvents.call(this);
+        if (!events.rotate) return events;
+        // Kept on the renderer: Leaflet unbinds with the same function it bound.
+        this._onTurn ??= (() => {
+            let timer = 0, last = 0;
+            const redraw = () => { if (this._map) { last = performance.now(); this._update(); } };
+            return () => {
+                const visible = this._map?._getPaddedPixelBounds?.(0);
+                if (visible && this._bounds?.contains(visible)) return;
+                clearTimeout(timer);
+                const wait = last + 100 - performance.now();
+                if (wait > 0) timer = window.setTimeout(redraw, wait);
+                else redraw();
+            };
+        })();
+        return { ...events, rotate: this._onTurn };
+    };
+}
+
 const map = L.map('map', {
     minZoom: 15, maxZoom: 22,
-    zoomSnap: 0.25, zoomDelta: 0.5,
-    wheelPxPerZoomLevel: 90, wheelDebounceTime: 25,
-    zoomAnimationThreshold: 10
+    // Any zoom, not a grid: wheel and trackpad zooming is continuous (see below).
+    zoomSnap: 0, zoomDelta: 0.5,
+    scrollWheelZoom: false,
+    zoomAnimationThreshold: 10,
+    // leaflet-rotate: the trackpad gesture and compass below turn the map; its
+    // own control and shortcuts stay off.
+    rotate: true, rotateControl: false, shiftKeyRotate: false, touchRotate: false
 }).setView([53.5264, -113.5255], 16); // Start closer
 map.on('moveend', () => {
     const center = map.getCenter();
@@ -35,6 +84,8 @@ map.on('moveend', () => {
     if (!center.equals(clamped)) map.setView(clamped, map.getZoom(), { animate: false });
 });
 map.zoomControl!.setPosition('bottomright');
+/** Leaflet internals used for frame-by-frame gestures (types below). */
+const mapInternals = map as unknown as MapInternals;
 
 const addFallbackTiles = () => L.tileLayer(
     'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
@@ -45,20 +96,81 @@ const addFallbackTiles = () => L.tileLayer(
     }
 ).addTo(map);
 
+type GlMap2d = FilterableMaplibreMap & {
+    once?: (e: string, cb: () => void) => void;
+    jumpTo?(o: { center?: [number, number]; zoom?: number; bearing?: number }): void;
+    redraw?(): void;
+};
+let glMap2d: GlMap2d | null = null;
+let glMap2dLoaded = false;
+const baseFilters2d = new Map<string, unknown>();
+const labelFilters: LabelFilterState = defaultLabelFilters();
+
+/** The 2D map's bearing, in MapLibre's sense (leaflet-rotate turns the other way). */
+const bearing2d = (): number => -(map.getBearing?.() ?? 0);
+const setBearing2d = (bearing: number): void => map.setBearing?.(-bearing);
+
 const maplibreGL = (L as unknown as { maplibreGL?: (options: Record<string, unknown>) => L.Layer }).maplibreGL;
 if (maplibreGL) {
     try {
+        const GL_PADDING = 0.15;
+        // The basemap is not turned with the rotated pane like a picture (its
+        // labels would turn sideways): it stays upright over the viewport and
+        // MapLibre draws it at the map's bearing. Below the rotated panes.
+        map.createPane('basemap').style.zIndex = '100';
         const glLayer = maplibreGL({
             style: 'https://tiles.openfreemap.org/styles/bright',
             updateInterval: 0,
-            padding: 0.15
-        }).addTo(map) as L.Layer & { _container?: HTMLElement; _glMap?: { jumpTo(o: unknown): void }; _zooming?: boolean; _update?: () => void };
+            padding: GL_PADDING,
+            pane: 'basemap'
+        }) as L.Layer & {
+            _container?: HTMLElement; _glMap?: GlMap2d; getMaplibreMap?: () => GlMap2d | undefined; _zooming?: boolean;
+            _update(): void; _throttledUpdate(): void; _transformGL(gl: GlMap2d): void; _transitionEnd(): void;
+            _resizeContainer(): void; _zoomEnd(): void;
+            _animateZoom?: (event: L.ZoomAnimEvent) => void;
+        };
+        /** The GL container's spot in the (unrotated) map pane: the viewport, padded. */
+        const glTopLeft = (): L.Point => mapInternals._getMapPanePos().multiplyBy(-1).subtract(map.getSize().multiplyBy(GL_PADDING)).round();
+        // The plugin places its container with containerPointToLayerPoint, which
+        // leaflet-rotate turns into rotated-pane coordinates; place it by hand.
+        // (Set before addTo: the plugin binds its event handlers when added.)
+        glLayer._update = glLayer._throttledUpdate = function () {
+            if (!glLayer._container || glLayer._zooming) return;
+            L.DomUtil.setPosition(glLayer._container, glTopLeft());
+            glLayer._transformGL(glLayer._glMap!);
+        };
+        glLayer._transformGL = gl => {
+            const center = map.getCenter();
+            gl.jumpTo?.({ center: [center.lng, center.lat], zoom: map.getZoom() - 1, bearing: bearing2d() });
+        };
+        // The canvas is never CSS-transformed here (see _animateZoom), so a
+        // finished zoom only needs a resize and a redraw at the final view.
+        glLayer._transitionEnd = () => requestAnimationFrame(() => {
+            if (!glLayer._container) return;
+            glLayer._resizeContainer();
+            glLayer._zoomEnd();
+        });
+        // The plugin animates zooms by CSS-scaling the GL canvas like a bitmap,
+        // so icons and labels grow with it and then snap back to their real size
+        // when MapLibre redraws at the new zoom. Redraw every frame instead.
+        glLayer._animateZoom = event => { if (glMap2d) animateGlZoom(glMap2d, event); };
+        glLayer.addTo(map);
+        // Leaflet hands the view back at zoomend; never let a late frame override it.
+        map.on('zoomend', () => cancelAnimationFrame(glZoomFrame));
+        glMap2d = glLayer.getMaplibreMap?.() ?? glLayer._glMap ?? null;
+        glMap2d?.once?.('style.load', () => {
+            glMap2dLoaded = true;
+            styleBasemapPois(glMap2d as unknown as StylableMaplibreMap);
+            applyMaplibreFilters(glMap2d!, labelFilters, baseFilters2d);
+        });
         // Keep the GL container pinned to the viewport during Leaflet flyTo zoom frames.
         map.on('zoom', () => {
-            if (!glLayer._container || !glLayer._zooming) return;
-            const offset = map.getSize().multiplyBy(0.15);
-            const topLeft = map.containerPointToLayerPoint([0, 0]).subtract(offset);
-            L.DomUtil.setPosition(glLayer._container, L.point(Math.round(topLeft.x), Math.round(topLeft.y)));
+            if (glLayer._container && glLayer._zooming) L.DomUtil.setPosition(glLayer._container, glTopLeft());
+        });
+        // Turn with the rest of the map, in the same frame.
+        map.on('rotate', () => {
+            glMap2d?.jumpTo?.({ bearing: bearing2d() });
+            glMap2d?.redraw?.();
         });
     } catch {
         addFallbackTiles();
@@ -66,6 +178,136 @@ if (maplibreGL) {
 } else {
     addFallbackTiles();
 }
+
+/** Leaflet's zoom transition: `transform 0.25s cubic-bezier(0, 0, 0.25, 1)`. */
+const ZOOM_ANIM_MS = 250;
+function zoomAnimEase(x: number): number {
+    // Solve the curve's x(t) = x by bisection (x1 = 0, x2 = 0.25), then return y(t) (y1 = 0, y2 = 1).
+    const bezier = (t: number, p1: number, p2: number) => 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t * t * p2 + t ** 3;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 24; i++) {
+        const mid = (lo + hi) / 2;
+        if (bezier(mid, 0, 0.25) < x) lo = mid; else hi = mid;
+    }
+    return bezier((lo + hi) / 2, 0, 1);
+}
+let glZoomFrame = 0;
+/** Follow a Leaflet zoom animation frame by frame in MapLibre, matching the
+ *  CSS transition the other layers use: each layer's translate and scale are
+ *  interpolated linearly along the same curve, which is a zoom about a fixed point. */
+function animateGlZoom(gl: GlMap2d, event: L.ZoomAnimEvent): void {
+    cancelAnimationFrame(glZoomFrame);
+    const z0 = map.getZoom();
+    const from = map.project(map.getCenter(), z0), to = map.project(event.center, z0);
+    const scale = map.getZoomScale(event.zoom, z0), start = performance.now();
+    const frame = (now: number) => {
+        // Stop on elapsed time: the eased value only approaches 1, so it can't end the loop.
+        const done = now - start >= ZOOM_ANIM_MS;
+        const k = done ? 1 : zoomAnimEase((now - start) / ZOOM_ANIM_MS);
+        const s = 1 + (scale - 1) * k;
+        const center = map.unproject(from.add(to.subtract(from).multiplyBy(k * scale / s)), z0);
+        gl.jumpTo?.({ center: [center.lng, center.lat], zoom: z0 + Math.log2(s) - 1 });
+        gl.redraw?.(); // draw now, in step with the CSS-animated layers
+        if (!done) glZoomFrame = requestAnimationFrame(frame);
+    };
+    glZoomFrame = requestAnimationFrame(frame);
+}
+
+// --- Wheel and trackpad zoom ------------------------------------------
+// Leaflet's wheel zoom collects events, then plays a fixed-length animation per
+// burst, so trackpads feel slow and steppy. The shared gesture zooms continuously
+// (with inertia for pinches) and Leaflet follows frame by frame, the same way it
+// follows a touch pinch.
+/** Zoom levels per wheel pixel. Trackpad pinches arrive as ctrl+wheel events
+ *  with small deltas, so they get a much higher rate than scrolling. The 3D
+ *  view uses the same pinch rate. */
+const PINCH_ZOOM_RATE = 0.025;
+const WHEEL_ZOOM_RATE = 1 / 180;
+type MapInternals = {
+    _animatingZoom?: boolean;
+    _getMapPanePos(): L.Point;
+    _moveStart(zoomChanged: boolean, noMoveStart: boolean): void;
+    _move(center: L.LatLng, zoom: number, data?: object): void;
+    _moveEnd(zoomChanged: boolean): void;
+    _getBoundsCenterZoom(bounds: L.LatLngBounds, options?: L.FitBoundsOptions): { center: L.LatLng; zoom: number };
+};
+
+// --- Rotation ---------------------------------------------------------
+// A two-finger twist (Safari) or circling scroll turns the map; the compass
+// turns it back to north. Registered before the wheel zoom, so a circling
+// scroll can take its events over once it is recognised.
+const rotate2d = attachRotateGesture(el('map'), {
+    getBearing: bearing2d,
+    setBearing: setBearing2d,
+    getZoom: () => map.getZoom(),
+    setZoom: zoom => {
+        mapInternals._move(map.getCenter(), zoom, { pinch: true, round: false });
+        glMap2d?.redraw?.();
+    },
+    stopZoom: () => wheelZoom2d.stop(),
+    start() { cancelAnimationFrame(northFrame); map.stop(); mapInternals._moveStart(true, false); },
+    // Labels, plans and the centre clamp catch up on moveend.
+    end: () => mapInternals._moveEnd(true)
+});
+
+const NORTH_MS = 400;
+let northFrame = 0;
+/** Ease the 2D map back to north-up. */
+function faceNorth2d(): void {
+    rotate2d.stop();
+    cancelAnimationFrame(northFrame);
+    const from = bearing2d(), turn = ((from % 360) + 540) % 360 - 180;
+    if (Math.abs(turn) < 0.01) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const start = performance.now();
+    mapInternals._moveStart(false, false);
+    const frame = (now: number) => {
+        const t = reduced ? 1 : Math.min(1, (now - start) / NORTH_MS);
+        setBearing2d(from - turn * (1 - (1 - t) ** 3));
+        if (t < 1) northFrame = requestAnimationFrame(frame);
+        else mapInternals._moveEnd(false);
+    };
+    northFrame = requestAnimationFrame(frame);
+}
+const compass2d = createCompass('leaflet-bar leaflet-control', faceNorth2d);
+L.DomEvent.disableClickPropagation(compass2d.element);
+const compassControl = new L.Control({ position: 'bottomright' });
+compassControl.onAdd = () => compass2d.element;
+compassControl.addTo(map); // bottom corners stack upwards: above the zoom buttons
+map.on('rotate', () => compass2d.setBearing(bearing2d()));
+compass2d.setBearing(bearing2d());
+
+// Fitting bounds adds the padding offset in unrotated pixels; on a turned map
+// it must be turned too, or routes end up beside the planner card, not clear of it.
+const fitCenterZoom = mapInternals._getBoundsCenterZoom;
+mapInternals._getBoundsCenterZoom = function (bounds, options = {}) {
+    const fit = fitCenterZoom.call(this, bounds, options);
+    const radians = (map.getBearing?.() ?? 0) * Math.PI / 180;
+    if (!radians || !Number.isFinite(fit.zoom)) return fit;
+    const topLeft = L.point(options.paddingTopLeft ?? options.padding ?? [0, 0]);
+    const bottomRight = L.point(options.paddingBottomRight ?? options.padding ?? [0, 0]);
+    const offset = bottomRight.subtract(topLeft).divideBy(2);
+    // Screen to map pixels: turn back by the bearing.
+    const cos = Math.cos(-radians), sin = Math.sin(-radians);
+    const turned = L.point(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos);
+    const center = map.project(fit.center, fit.zoom).subtract(offset).add(turned);
+    return { center: map.unproject(center, fit.zoom), zoom: fit.zoom };
+};
+
+const wheelZoom2d = attachWheelZoom(el('map'), {
+    getZoom: () => map.getZoom(),
+    zoomRange: () => [map.getMinZoom(), map.getMaxZoom()],
+    accept: () => !mapInternals._animatingZoom,
+    start() { map.stop(); mapInternals._moveStart(true, false); },
+    apply(zoom, x, y) {
+        // Keep the point under the cursor still.
+        const half = map.getSize().divideBy(2);
+        const offset = L.point(x, y).subtract(half).multiplyBy(1 - 1 / map.getZoomScale(zoom, map.getZoom()));
+        mapInternals._move(map.containerPointToLatLng(half.add(offset)), zoom, { pinch: true, round: false });
+        glMap2d?.redraw?.(); // draw the basemap now, in step with the other layers
+    },
+    end: () => mapInternals._moveEnd(true)
+}, { pinch: PINCH_ZOOM_RATE, wheel: WHEEL_ZOOM_RATE });
 
 let locations: Record<string, [number, number]> = {};
 const indoorBuildings: IndoorBuilding[] = [];
@@ -78,8 +320,7 @@ let stepRows: StepRow[] = [];
 let returnRow: { button: HTMLButtonElement; building: IndoorBuilding; floor: number } | null = null;
 /** The 3D view, created (and three.js downloaded) on the first switch to 3D. */
 let view3d: Map3d | null = null;
-/** The building outlines and pedways, for the 3D view to cross-fade with its buildings. */
-let outlines3d: GeoJSON.FeatureCollection | null = null;
+let entrances3d: GeoJSON.FeatureCollection<GeoJSON.Point> | null = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -92,7 +333,10 @@ const END_MARKER = '<svg width="34" height="44" viewBox="0 0 36 46" aria-hidden=
     + '<circle cx="18" cy="16" r="6" fill="#fff"/></svg>';
 const startIcon = L.divIcon({ className: 'selection-marker', iconSize: [26, 26], iconAnchor: [13, 13], html: START_MARKER });
 const endIcon = L.divIcon({ className: 'selection-marker', iconSize: [34, 44], iconAnchor: [17, 42], html: END_MARKER });
-map.createPane('routes'); map.getPane('routes')!.style.zIndex = '450';
+// leaflet-rotate turns vectors with the map but keeps markers upright, each in
+// its own parent pane: route lines go in the turned one, route badges in the upright one.
+map.createPane('routes', map.getPane('rotatePane')).style.zIndex = '450';
+map.createPane('routeBadges', map.getPane('norotatePane')).style.zIndex = '450';
 for (const create of [createSubMap, createCscMap, createUcommMap]) {
     try {
         indoorBuildings.push(await create(map, selectPoint, renderRoute));
@@ -185,30 +429,63 @@ const entranceLayer = L.layerGroup();
 let entrancesOn = false;
 const entranceIcon = L.divIcon({
     className: 'entrance-icon',
-    html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V3h14v18M3 21h18M8 21V6l8-1v16"/><path d="M12 13h1"/></svg>',
+    html: badgeHtml(OVERLAY_STYLES.entrance),
     iconSize: [22, 22],
     iconAnchor: [11, 11]
 });
-const isEntrance = (feature: GeoJSON.Feature): boolean => feature.geometry?.type === 'Point'
-    && Boolean(feature.properties?.entrance) && feature.properties!.entrance !== 'no';
 const isBuildingOutline = (feature: GeoJSON.Feature): boolean =>
     (feature.geometry?.type === 'Polygon' || feature.geometry?.type === 'MultiPolygon') && Boolean(feature.properties?.building);
-/** Bridges, tunnels and indoor corridors that join buildings. */
-const isPedway = (feature: GeoJSON.Feature): boolean => {
-    const tags = feature.properties ?? {};
-    return feature.geometry?.type === 'LineString' && (['yes', 'corridor'].includes(tags.indoor)
-        || ['yes', 'pedestrian'].includes(tags.bridge) || tags.man_made === 'bridge' || ['yes', 'covered'].includes(tags.tunnel));
-};
 
 /** Entrances only help once the map is close enough to tell them apart. */
 function syncEntrances(): void {
-    const wanted = el<HTMLInputElement>('showEntrances').checked && map.getZoom() >= 17.5;
+    const wanted = labelFilters.entrances && map.getZoom() >= ENTRANCE_MIN_ZOOM_2D;
     if (wanted === entrancesOn) return;
     entrancesOn = wanted;
     if (wanted) entranceLayer.addTo(map);
     else map.removeLayer(entranceLayer);
 }
-el<HTMLInputElement>('showEntrances').addEventListener('change', syncEntrances);
+
+const filterBoxes = Array.from(el('filterMenu').querySelectorAll<HTMLInputElement>('input[data-filter]'));
+
+function syncFilters(): void {
+    if (filterBoxes.length) {
+        for (const box of filterBoxes) {
+            const id = box.dataset.filter as LabelFilterId | undefined;
+            if (id && id in labelFilters) labelFilters[id] = box.checked;
+        }
+        const active = filterBoxes.filter(box => box.checked).length;
+        const count = el('filterCount');
+        count.textContent = `${active}/${filterBoxes.length}`;
+        count.hidden = active === filterBoxes.length;
+        const toggle = el('toggleFilters');
+        if (active < filterBoxes.length) toggle.classList.add('is-filtered');
+        else toggle.classList.remove('is-filtered');
+    } else {
+        labelFilters.entrances = el<HTMLInputElement>('showEntrances').checked;
+        labelFilters.stairs = el<HTMLInputElement>('showStairs').checked;
+    }
+    syncEntrances();
+    if (glMap2d && glMap2dLoaded) applyMaplibreFilters(glMap2d, labelFilters, baseFilters2d);
+    indoorBuildings.forEach(building => building.refreshLabels(true));
+    view3d?.setLabelFilters({ ...labelFilters });
+}
+
+const setAllFilters = (checked: boolean): void => {
+    for (const box of filterBoxes) if (!box.disabled) box.checked = checked;
+    const stairs = el<HTMLInputElement>('showStairs');
+    if (!stairs.disabled) stairs.dispatchEvent(new Event('change'));
+    syncFilters();
+};
+el('toggleFilters').addEventListener('click', () => {
+    const menu = el('filterMenu');
+    menu.hidden = !menu.hidden;
+    el('toggleFilters').setAttribute('aria-expanded', String(!menu.hidden));
+});
+el('filtersAll').addEventListener('click', () => setAllFilters(true));
+el('filtersNone').addEventListener('click', () => setAllFilters(false));
+for (const box of filterBoxes) box.addEventListener('change', syncFilters);
+if (!filterBoxes.length) el<HTMLInputElement>('showEntrances').addEventListener('change', syncFilters);
+syncFilters();
 
 function resolveName(name: string): SelectedPoint | null {
     const indoor = indoorBuildings.map(building => building.endpoint(name)).find(Boolean);
@@ -236,24 +513,23 @@ fetch('/map.geojson')
     .then((data: GeoJSON.FeatureCollection) => {
         indoorBuildings.forEach(building => building.setFootprints(data.features));
         const mapped = new Set(indoorBuildings.map(building => building.buildingName));
-        outlines3d = { type: 'FeatureCollection', features: data.features.flatMap(feature => {
-            const kind = isBuildingOutline(feature) ? 'building' : isPedway(feature) ? 'pedway' : null;
-            return kind ? [{ ...feature, properties: { kind, mapped: mapped.has(feature.properties?.name) } }] : [];
-        }) };
-        view3d?.setOutlines(outlines3d);
-        // Only buildings, pedways and entrances are drawn; raw road and path
-        // geometry would just be noise on top of the basemap.
+        entrances3d = entrancesGeoJSON(data.features);
+        view3d?.setEntrances(entrances3d);
+        // Only building footprints and entrances are used; raw road and path
+        // geometry would just be noise on top of the basemap. Footprints are
+        // invisible hover targets that only show while the pointer is over them.
         const buildings: L.GeoJSON = L.geoJSON(data, {
             filter: isBuildingOutline,
-            style: (feature?: GeoJSON.Feature): L.PathOptions => mapped.has(feature?.properties?.name)
-                ? { color: '#2c7a56', weight: 1.6, fillColor: '#edf2ef', fillOpacity: 0.22 }
-                : { color: '#b2c2ba', weight: 1.1, fillColor: '#edf2ef', fillOpacity: 0.35 },
+            style: (feature?: GeoJSON.Feature): L.PathOptions => ({
+                color: mapped.has(feature?.properties?.name) ? '#2c7a56' : '#b2c2ba',
+                weight: 2, opacity: 0, fillColor: '#edf2ef', fillOpacity: 0
+            }),
             onEachFeature: (feature: GeoJSON.Feature, layer: L.Layer) => {
                 const name = feature.properties?.name as string | undefined;
                 if (!name) return;
                 layer.bindTooltip(labelFor(mapped.has(name) ? `${name} · Indoor map` : name), { sticky: true, direction: 'top' });
                 layer.on({
-                    mouseover: () => { if (map.getZoom() < 19) (layer as L.Path).setStyle({ weight: 2, fillOpacity: 0.6 }); },
+                    mouseover: () => { if (map.getZoom() < 19) (layer as L.Path).setStyle({ opacity: 1, fillOpacity: 0.6 }); },
                     mouseout: () => buildings.resetStyle(layer),
                     click: (event: L.LeafletMouseEvent) => {
                         // Zoomed in, clicks belong to the indoor plan and the map handler.
@@ -265,14 +541,9 @@ fetch('/map.geojson')
             }
         }).addTo(map);
         L.geoJSON(data, {
-            filter: isPedway,
-            style: { color: '#2d7a5b', weight: 2.5, opacity: 0.55, dashArray: '4 5', interactive: false }
-        }).addTo(map);
-        L.geoJSON(data, {
-            filter: isEntrance,
+            filter: isEntranceFeature,
             pointToLayer: (feature: GeoJSON.Feature, latlng: L.LatLng) => {
-                const type = feature.properties!.entrance as string;
-                const label = feature.properties!.name || (type === 'yes' ? 'Entrance' : `${type.charAt(0).toUpperCase()}${type.slice(1)} entrance`);
+                const label = entranceLabel(feature);
                 const marker = L.marker(latlng, {
                     icon: entranceIcon,
                     title: label,
@@ -293,6 +564,7 @@ fetch('/map.geojson')
         toggle.checked = false;
         toggle.disabled = true;
         toggle.parentElement!.title = 'Entrance data could not be loaded. Refresh to try again.';
+        syncFilters();
     });
 
 function smoothCoords(coords: [number, number][], radius = 5, arcSteps = 8): [number, number][] {
@@ -342,7 +614,7 @@ function pill(latlng: L.LatLngExpression, className: string, text: string, tip: 
     label.className = className;
     label.textContent = text;
     L.marker(latlng, {
-        pane: 'routes', zIndexOffset: 500,
+        pane: 'routeBadges', zIndexOffset: 500,
         icon: L.divIcon({ className: 'pill-anchor', iconSize: [0, 0], html: label })
     }).on('click', onClick).bindTooltip(labelFor(tip), { direction: 'top', offset: [0, -14] }).addTo(routeLayer);
 }
@@ -573,7 +845,15 @@ function fitPadding(indoor: boolean): { paddingTopLeft: [number, number]; paddin
 
 function frame(bounds: L.LatLngBounds, maxZoom: number, indoor: boolean): void {
     const options: L.FitBoundsOptions = { ...fitPadding(indoor), maxZoom };
-    if (typeof map.flyToBounds === 'function') map.flyToBounds(bounds, options);
+    if (typeof map.flyToBounds === 'function') {
+        const fit = (map as unknown as { _getBoundsCenterZoom?(b: L.LatLngBounds, o: L.FitBoundsOptions): { center: L.LatLng; zoom: number } })
+            ._getBoundsCenterZoom?.(bounds, options);
+        const center = fit?.center ?? bounds.getCenter(), zoom = fit?.zoom ?? maxZoom;
+        const size = map.getSize();
+        const ms = glideDuration(map.latLngToContainerPoint(center).distanceTo(size.divideBy(2)),
+            zoom - map.getZoom(), Math.max(size.x, size.y));
+        map.flyToBounds(bounds, ms ? { ...options, duration: ms / 1000 } : options);
+    }
     else map.fitBounds(bounds, options);
 }
 
@@ -711,17 +991,19 @@ async function load3d(): Promise<Map3d> {
         campusBounds: { west: centerLimit.getWest(), south: centerLimit.getSouth(), east: centerLimit.getEast(), north: centerLimit.getNorth() },
         indoorNames: indoorBuildings.map(building => building.buildingName),
         markerHtml: { start: START_MARKER, end: END_MARKER },
+        pinchZoomRate: PINCH_ZOOM_RATE,
         // The same effect as clicking a building outline in 2D.
         onSelectBuilding: (name, at) => selectPoint(resolveName(name) ?? { lat: at.lat, lon: at.lng, name }),
         // Floor plans are 2D-only, so ground clicks are plain campus points.
         onSelectPoint: at => selectPoint({ lat: at.lat, lon: at.lng })
     });
-    if (outlines3d) view.setOutlines(outlines3d);
+    if (entrances3d) view.setEntrances(entrances3d);
+    view.setLabelFilters({ ...labelFilters });
     return view;
 }
 
-/** Leaflet only shows zooms on its 0.25 snap grid within its zoom limits. */
-const snapZoom = (zoom: number): number => Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), Math.round(zoom * 4) / 4));
+/** Leaflet shows any zoom within its zoom limits. */
+const snapZoom = (zoom: number): number => Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), zoom));
 
 /** The 3D view, loaded once (in the background after page load, see below). */
 let loading3d: Promise<Map3d> | null = null;
@@ -735,6 +1017,9 @@ const in3d = (): boolean => mode === '3d';
 
 async function enter3d(): Promise<void> {
     mode = '3d';
+    wheelZoom2d.stop(); // the 3D view starts from where the 2D map is now
+    rotate2d.stop();
+    cancelAnimationFrame(northFrame);
     updateToggle(true);
     try {
         // Usually already preloaded; only a very early click waits here.
@@ -744,7 +1029,7 @@ async function enter3d(): Promise<void> {
         document.body.classList.add('is-3d');
         sync3d();
         const center = map.getCenter();
-        view.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
+        view.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom(), bearing: bearing2d() });
     } catch (error) {
         console.error(error);
         mode = '2d';
@@ -765,6 +1050,7 @@ function leave3d(): Promise<void> {
         const view = await view3d!.flatten(snapZoom);
         if (!view || mode !== 'leaving') return;
         map.setView([view.lat, view.lng], view.zoom, { animate: false });
+        setBearing2d(view.bearing ?? 0);
         document.body.classList.remove('is-3d');
         if (await view3d!.hide(true) && mode === 'leaving') mode = '2d';
     })();
@@ -807,6 +1093,8 @@ else window.addEventListener('load', () => whenIdle(preload3d), { once: true });
 // Plans fade in and out with zoom; redraw the route only when that or a floor changed.
 map.on('zoomend moveend', () => {
     syncEntrances();
+    // Room labels are laid out upright: lay them out again after a turn (no-op otherwise).
+    indoorBuildings.forEach(building => building.refreshLabels());
     if (visKey() !== lastVisKey) renderRoute();
 });
 el<HTMLInputElement>('preferIndoor').addEventListener('change', () => {

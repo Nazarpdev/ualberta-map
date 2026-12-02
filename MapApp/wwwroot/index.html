@@ -14,6 +14,7 @@
             --shadow: 0 6px 28px #20382b24; --ring: #83bca1;
         }
         * { box-sizing: border-box; }
+        html, body { overscroll-behavior: none; } /* sideways two-finger swipes turn the map, never go back/forward */
         body { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); }
         #map { height: 100vh; height: 100dvh; isolation: isolate; } /* keeps Leaflet's pane z-indexes below #map3d */
         .leaflet-gl-layer { pointer-events: none; }
@@ -76,6 +77,17 @@
         .chip input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
         .chip:has(input:checked) { background: #e6f1eb; border-color: #a9cbb8; color: var(--green); }
         .chip:has(input:focus-visible) { outline: 3px solid var(--ring); outline-offset: 2px; }
+        .chip:has(input:disabled) { opacity: .5; cursor: default; }
+        .filter-toggle { gap: 5px; }
+        .filter-toggle svg { width: 13px; height: 13px; flex-shrink: 0; }
+        .filter-toggle[aria-expanded="true"], .filter-toggle.is-filtered { background: #e6f1eb; border-color: #a9cbb8; color: var(--green); }
+        .filter-count { padding: 1px 6px; border-radius: 999px; background: var(--green); color: #fff; font-size: 10px; line-height: 1.4; }
+        .filter-menu { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: #f8f9f6; }
+        .filter-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; color: var(--muted); }
+        .filter-actions { display: flex; gap: 8px; }
+        .filter-actions button { padding: 0; border: 0; background: none; color: var(--green); font-size: 11px; font-weight: 600; cursor: pointer; }
+        .filter-actions button:hover { text-decoration: underline; }
+        .filter-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
         .route-status { margin: 12px 0 0; padding: 8px 10px; border-radius: 10px; background: var(--wash); font-size: 12px; color: var(--muted); animation: fade-in .2s ease; }
         .route-status.is-error { background: #fbeceb; color: #a73529; }
 
@@ -92,10 +104,21 @@
         .leaflet-bar { border: 1px solid var(--line) !important; border-radius: 12px; overflow: hidden; box-shadow: var(--shadow); }
         .leaflet-bar a { color: #435b4d; }
         .leaflet-tooltip { transition: opacity .15s ease; }
+
+        /* Mini compass, in the 2D (Leaflet) and 3D (MapLibre) control corners */
+        .map-compass { border-radius: 50% !important; overflow: hidden; }
+        .map-compass button { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 0; background: #fff; cursor: pointer; }
+        .maplibregl-ctrl.map-compass button { width: 29px; height: 29px; }
+        .map-compass button:hover { background: var(--wash); }
+        .map-compass-needle { display: block; width: 22px; height: 22px; }
+        .map-compass-needle svg { display: block; width: 100%; height: 100%; }
         .leaflet-zoom-anim .leaflet-tooltip { opacity: 0 !important; }
-        .entrance-icon { display: flex; align-items: center; justify-content: center; min-width: 22px; min-height: 22px; border: 1px solid #a6bbae; border-radius: 50%; background: #fff; color: var(--route); box-shadow: 0 1px 4px #20382b26; }
-        .entrance-icon svg { width: 14px; height: 14px; flex-shrink: 0; }
-        .stair-icon { color: #675389; border-color: #b9aec8; }
+        /* Map icons (see poi-icons.mts): a round badge in the category colour (--poi) with a white glyph and ring. */
+        .entrance-icon, .sub-amenity-icon { display: flex; background: none; border: 0; }
+        .poi-badge { --poi: var(--poi-light, #76828d); --poi-ring: #fff; --poi-shadow: rgba(20, 30, 25, .4); box-sizing: border-box; display: grid; place-items: center; width: 100%; height: 100%; border: 1.5px solid var(--poi-ring); border-radius: 50%; background: var(--poi); box-shadow: 0 1px 2.5px var(--poi-shadow); }
+        /* Dark mode badges: lifted colours, dark ring. Turned on with <html data-theme="dark">. */
+        html[data-theme="dark"] .poi-badge { --poi: var(--poi-dark, #a3adb6); --poi-ring: #1d2124; --poi-shadow: rgba(0, 0, 0, .6); }
+        .poi-badge svg { width: 66%; height: 66%; overflow: visible; }
         .selection-marker { background: none; border: 0; }
         .selection-marker svg { display: block; overflow: visible; filter: drop-shadow(0 2px 3px #20382b40); }
 
@@ -143,9 +166,6 @@
         .sub-space { cursor: pointer; }
         .sub-space-selected { stroke: var(--route); stroke-width: 2.5px; filter: drop-shadow(0 0 3px #1b6b4b80); }
         .sub-space:focus, .sub-room-label:focus, .sub-amenity-icon:focus { outline: none; }
-        .sub-amenity-icon { display: flex; align-items: center; justify-content: center; border: 1px solid #9daea3; border-radius: 4px; background: #fff; color: #435b4d; font: 600 9px/1 system-ui, sans-serif; box-shadow: 0 1px 3px #20382b14; }
-        .sub-lift, .sub-pedway { font-size: 14px; }
-        .sub-pedway { color: var(--route); border-color: #7ca28d; }
 
         @media (max-width: 640px) {
             .route-panel { top: 10px; left: 10px; width: auto; right: 10px; max-width: none; max-height: calc(100dvh - 20px); padding: 12px 14px; border-radius: 16px; }
@@ -187,8 +207,33 @@
             </div>
             <div class="chips">
                 <label class="chip">Prefer indoor<input id="preferIndoor" type="checkbox"></label>
-                <label class="chip">Entrances<input id="showEntrances" type="checkbox" checked></label>
-                <label class="chip">Stairs<input id="showStairs" type="checkbox" checked></label>
+                <button id="toggleFilters" class="chip filter-toggle" type="button" aria-expanded="false" aria-controls="filterMenu">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+                    Labels
+                    <span id="filterCount" class="filter-count" hidden></span>
+                </button>
+            </div>
+            <div id="filterMenu" class="filter-menu" hidden>
+                <div class="filter-head">
+                    <span>Show on map</span>
+                    <div class="filter-actions">
+                        <button id="filtersAll" type="button">All</button>
+                        <button id="filtersNone" type="button">None</button>
+                    </div>
+                </div>
+                <div class="filter-grid">
+                    <label class="chip">Entrances<input id="showEntrances" type="checkbox" data-filter="entrances" checked></label>
+                    <label class="chip">Parking<input type="checkbox" data-filter="parking" checked></label>
+                    <label class="chip">Washrooms<input type="checkbox" data-filter="washrooms" checked></label>
+                    <label class="chip">Transit<input type="checkbox" data-filter="transit" checked></label>
+                    <label class="chip">Food &amp; drink<input type="checkbox" data-filter="food" checked></label>
+                    <label class="chip">Shops &amp; services<input type="checkbox" data-filter="services" checked></label>
+                    <label class="chip">Campus &amp; culture<input type="checkbox" data-filter="campus" checked></label>
+                    <label class="chip">Parks &amp; sports<input type="checkbox" data-filter="parks" checked></label>
+                    <label class="chip">Pedways<input type="checkbox" data-filter="pedways" checked></label>
+                    <label class="chip">Stairs<input id="showStairs" type="checkbox" data-filter="stairs" checked></label>
+                    <label class="chip">Streets &amp; places<input type="checkbox" data-filter="streets" checked></label>
+                </div>
             </div>
             <p id="routeStatus" class="route-status" role="status" aria-live="polite" hidden></p>
             <div id="routeSteps" aria-label="Route summary and floor changes"></div>
@@ -223,6 +268,7 @@
     <div id="map"></div>
     <div id="map3d" hidden></div>
     <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js"></script>
     <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
     <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js"></script>
     <!-- three.js is only downloaded when the 3D view is first opened (map3d.mjs). -->
