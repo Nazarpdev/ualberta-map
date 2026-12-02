@@ -1,0 +1,319 @@
+/** The 3D campus view: a MapLibre map (pitch/rotate) with the real building
+ *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
+import * as THREE from 'three';
+import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map as MaplibreMap, MapMouseEvent } from 'maplibre-gl';
+import {
+    clampCenter, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
+} from './map3d-data.mjs';
+import type { Bounds, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
+
+export type { LeafletView } from './map3d-data.mjs';
+export interface LatLon { lat: number; lon: number }
+/** A building to highlight: matched by name first, else by the footprint under the point. */
+export interface HighlightTarget extends LatLon { name?: string | null }
+export interface Padding { top: number; right: number; bottom: number; left: number }
+
+export interface Map3dOptions {
+    container: HTMLElement;
+    /** The centre is kept inside these bounds, like the 2D map's clamp. */
+    campusBounds: Bounds;
+    /** Buildings with indoor plans (tinted green). */
+    indoorNames: string[];
+    /** Marker SVG markup shared with the 2D map. */
+    markerHtml: { start: string; end: string };
+    onSelectBuilding(name: string, lngLat: { lat: number; lng: number }): void;
+    onSelectPoint(lngLat: { lat: number; lng: number }): void;
+    dataUrl?: string;
+    styleUrl?: string;
+}
+
+export interface Map3d {
+    /** Show the 3D map at a Leaflet view and tilt into it. */
+    show(view: LeafletView): void;
+    /** Hide the 3D map and return its view for the 2D map. */
+    hide(): LeafletView;
+    readonly visible: boolean;
+    /** Route lines in Leaflet [lat, lng] order. */
+    setRoute(lines: [number, number][][]): void;
+    setMarkers(start: LatLon | null, end: LatLon | null): void;
+    setHighlights(targets: { start?: HighlightTarget | null; end?: HighlightTarget | null }): void;
+    flyToPoint(point: LatLon): void;
+    flyToBounds(points: [number, number][], padding: Padding, maxZoom?: number): void;
+}
+
+const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
+const DATA_URL = '/3d/campus-buildings.json';
+const ROUTE_COLOR = '#1b6b4b';
+const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' } as const;
+const HOVER_EMISSIVE = 0x3a3a3a;
+const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
+const LAYER_ID = 'campus-buildings-3d';
+
+interface BuildingMesh { data: CampusBuilding; mesh: THREE.Mesh; material: THREE.MeshLambertMaterial; indoor: boolean; key: string }
+interface Hit { building: BuildingMesh; lngLat: { lat: number; lng: number } }
+
+export function createMap3d(options: Map3dOptions): Map3d {
+    const { container, campusBounds } = options;
+    const indoorKeys = new Set(options.indoorNames.map(normalizeName));
+    container.hidden = false;
+    const map: MaplibreMap = new maplibregl.Map({
+        container,
+        style: options.styleUrl ?? STYLE_URL,
+        center: [(campusBounds.west + campusBounds.east) / 2, (campusBounds.south + campusBounds.north) / 2],
+        zoom: 15,
+        minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, maxPitch: 70,
+        canvasContextAttributes: { antialias: true },
+        attributionControl: { compact: true }
+    });
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+
+    // Same rule as Leaflet: clamp the centre (not the viewport) so zoom limits still apply.
+    map.on('moveend', () => {
+        const center = map.getCenter().toArray() as [number, number];
+        const clamped = clampCenter(center, campusBounds);
+        if (clamped[0] !== center[0] || clamped[1] !== center[1]) map.jumpTo({ center: clamped });
+    });
+
+    // --- three.js scene -------------------------------------------------
+    const scene = new THREE.Scene();
+    const camera = new THREE.Camera();
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x8d8a83, 1.9);
+    hemi.position.set(0, 0, 1); // model space is z-up
+    const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+    sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
+    scene.add(hemi, sun);
+    const buildings: BuildingMesh[] = [];
+    const modelMatrix = new THREE.Matrix4();
+    let origin: maplibregl.MercatorCoordinate | null = null, metre = 1;
+    let renderer: THREE.WebGLRenderer | null = null;
+    let haveMatrix = false;
+
+    const layer: CustomLayerInterface = {
+        id: LAYER_ID,
+        type: 'custom',
+        renderingMode: '3d',
+        onAdd(_map, gl) {
+            try {
+                renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl as WebGL2RenderingContext, antialias: true });
+                renderer.autoClear = false;
+            } catch (error) {
+                console.error('3D buildings need WebGL 2', error);
+            }
+        },
+        render(_gl, args: CustomRenderMethodInput) {
+            if (!renderer || !origin) return;
+            camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]).multiply(modelMatrix);
+            camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+            haveMatrix = true;
+            renderer.resetState();
+            renderer.render(scene, camera);
+        },
+        onRemove() { renderer?.dispose(); }
+    };
+
+    const toModel = (lng: number, lat: number): THREE.Vector2 => {
+        const point = maplibregl.MercatorCoordinate.fromLngLat([lng, lat], 0);
+        return new THREE.Vector2((point.x - origin!.x) / metre, -(point.y - origin!.y) / metre);
+    };
+    const toLngLat = (x: number, y: number): { lat: number; lng: number } => {
+        const lngLat = new maplibregl.MercatorCoordinate(origin!.x + x * metre, origin!.y - y * metre, 0).toLngLat();
+        return { lat: lngLat.lat, lng: lngLat.lng };
+    };
+
+    function addBuildings(raw: RawCampusBuildings): void {
+        const data = parseCampusBuildings(raw, message => console.warn(message));
+        origin = maplibregl.MercatorCoordinate.fromLngLat(data.origin, 0);
+        metre = origin.meterInMercatorCoordinateUnits();
+        // Mercator y points south; flipping it here keeps the meshes in
+        // east/north/up metres and the overall transform right-handed.
+        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
+        for (const item of data.buildings) {
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
+            geometry.computeVertexNormals(); // non-indexed: one flat normal per face
+            geometry.computeBoundingSphere();
+            const key = normalizeName(item.name);
+            const material = new THREE.MeshLambertMaterial({ color: COLORS.base, side: THREE.DoubleSide });
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.matrixAutoUpdate = false;
+            scene.add(mesh);
+            buildings.push({ data: item, mesh, material, indoor: Boolean(key) && indoorKeys.has(key), key });
+        }
+        applyColours();
+    }
+
+    // --- picking --------------------------------------------------------
+    const raycaster = new THREE.Raycaster();
+    const meshes = () => buildings.map(building => building.mesh);
+    const byMesh = (object: THREE.Object3D) => buildings.find(building => building.mesh === object);
+
+    /** The building under a screen point: the nearest mesh along the camera ray. */
+    function pick(point: { x: number; y: number }): Hit | null {
+        if (!haveMatrix || !buildings.length) return null;
+        const canvas = map.getCanvas();
+        const x = (point.x / canvas.clientWidth) * 2 - 1, y = 1 - (point.y / canvas.clientHeight) * 2;
+        const near = new THREE.Vector3(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
+        const far = new THREE.Vector3(x, y, 1).applyMatrix4(camera.projectionMatrixInverse);
+        raycaster.set(near, far.sub(near).normalize());
+        const hit = raycaster.intersectObjects(meshes(), false)[0];
+        const building = hit && byMesh(hit.object);
+        return building ? { building, lngLat: toLngLat(hit.point.x, hit.point.y) } : null;
+    }
+
+    /** The building whose footprint contains a point: cast straight down onto its roof. */
+    function buildingAt(lat: number, lon: number): BuildingMesh | undefined {
+        if (!origin) return undefined;
+        const at = toModel(lon, lat);
+        raycaster.set(new THREE.Vector3(at.x, at.y, 2000), new THREE.Vector3(0, 0, -1));
+        const hit = raycaster.intersectObjects(meshes(), false)[0];
+        return hit && byMesh(hit.object);
+    }
+
+    // --- colours --------------------------------------------------------
+    let hovered: BuildingMesh | null = null;
+    let targets: { start?: HighlightTarget | null; end?: HighlightTarget | null } = {};
+    const resolve = (target: HighlightTarget | null | undefined): BuildingMesh | undefined => {
+        if (!target) return undefined;
+        const key = normalizeName(target.name);
+        return (key && buildings.find(building => building.key === key)) || buildingAt(target.lat, target.lon);
+    };
+    function applyColours(): void {
+        const start = resolve(targets.start), end = resolve(targets.end);
+        for (const building of buildings) {
+            const colour = building === end ? COLORS.end : building === start ? COLORS.start
+                : building.indoor ? COLORS.indoor : COLORS.base;
+            building.material.color.set(colour);
+            building.material.emissive.setHex(building === hovered ? HOVER_EMISSIVE : 0);
+        }
+        map.triggerRepaint();
+    }
+
+    // --- hover and click ------------------------------------------------
+    const tip = document.createElement('div');
+    tip.className = 'map3d-tip';
+    tip.hidden = true;
+    container.appendChild(tip);
+    let pending: MapMouseEvent | null = null;
+    const hover = (event: MapMouseEvent | null) => {
+        const hit = event ? pick(event.point) : null;
+        const building = hit?.building.data.name ? hit.building : null;
+        if (building !== hovered) {
+            hovered = building;
+            applyColours();
+        }
+        map.getCanvas().style.cursor = building ? 'pointer' : '';
+        if (!building || !event) { tip.hidden = true; return; }
+        tip.textContent = building.indoor ? `${building.data.name} · Indoor map` : building.data.name;
+        tip.style.transform = `translate(${Math.round(event.point.x)}px, ${Math.round(event.point.y) - 14}px) translate(-50%, -100%)`;
+        tip.hidden = false;
+    };
+    map.on('mousemove', event => {
+        if (!pending) requestAnimationFrame(() => { const next = pending; pending = null; hover(next); });
+        pending = event;
+    });
+    map.on('mouseout', () => { pending = null; hover(null); });
+    map.on('movestart', () => { tip.hidden = true; });
+    map.on('click', event => {
+        const hit = pick(event.point);
+        if (hit) {
+            // Unnamed buildings are not selectable, but still block what is behind them.
+            const name = hit.building.data.name;
+            if (name) options.onSelectBuilding(name, hit.lngLat);
+            return;
+        }
+        options.onSelectPoint({ lat: event.lngLat.lat, lng: event.lngLat.lng });
+    });
+
+    // --- style, route and markers --------------------------------------
+    let routeData = routeGeoJSON([]);
+    let loaded = false;
+    map.on('load', () => {
+        loaded = true;
+        const style = map.getStyle();
+        const firstSymbol = style.layers.find(item => item.type === 'symbol')?.id;
+        for (const item of style.layers) {
+            if (!('source-layer' in item) || item['source-layer'] !== 'building') continue;
+            // OSM footprints stay as a flat ground fill under the meshes (drawn
+            // first, so they cannot z-fight); only fake-3D effects are removed.
+            if (item.type === 'fill-extrusion') map.setLayoutProperty(item.id, 'visibility', 'none');
+            else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint) map.setPaintProperty(item.id, 'fill-translate', [0, 0]);
+        }
+        map.addSource('route3d', { type: 'geojson', data: routeData });
+        const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round' } } as const;
+        // The route sits on the ground below the buildings, so walls hide it naturally...
+        map.addLayer({ ...line, id: 'route3d-casing', paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.92 } }, firstSymbol);
+        map.addLayer({ ...line, id: 'route3d-line', paint: { 'line-color': ROUTE_COLOR, 'line-width': 5 } }, firstSymbol);
+        map.addLayer(layer, firstSymbol);
+        // ...and a faint dashed copy above everything shows the parts that run
+        // indoors or behind a building (MapLibre draws layers above 3D ones without depth).
+        map.addLayer({ ...line, id: 'route3d-hidden', layout: { 'line-join': 'round', 'line-cap': 'butt' },
+            paint: { 'line-color': ROUTE_COLOR, 'line-width': 3, 'line-opacity': 0.55, 'line-dasharray': [1.2, 1.4] } });
+    });
+    fetch(options.dataUrl ?? DATA_URL)
+        .then(response => {
+            if (!response.ok) throw new Error(`3D buildings failed to load (${response.status})`);
+            return response.json() as Promise<RawCampusBuildings>;
+        })
+        .then(addBuildings)
+        .catch((error: unknown) => console.error(error));
+
+    const markerOf = (html: string, anchor: 'center' | 'bottom', offset: [number, number]) => {
+        const element = document.createElement('div');
+        element.className = 'selection-marker';
+        element.innerHTML = html;
+        return new maplibregl.Marker({ element, anchor, offset });
+    };
+    const markers = {
+        start: markerOf(options.markerHtml.start, 'center', [0, 0]),
+        end: markerOf(options.markerHtml.end, 'bottom', [0, 2])
+    };
+
+    const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    return {
+        get visible() { return !container.hidden; },
+        show(view) {
+            container.hidden = false;
+            map.resize();
+            const { center, zoom } = leafletToMaplibre(view);
+            map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
+            map.easeTo({ pitch: PITCH, duration: 900, animate: motion() });
+        },
+        hide() {
+            map.stop();
+            hover(null);
+            container.hidden = true;
+            return maplibreToLeaflet({ center: map.getCenter().toArray() as [number, number], zoom: map.getZoom() });
+        },
+        setRoute(lines) {
+            routeData = routeGeoJSON(lines);
+            if (loaded) (map.getSource('route3d') as GeoJSONSource | undefined)?.setData(routeData);
+        },
+        setMarkers(start, end) {
+            for (const [marker, point] of [[markers.start, start], [markers.end, end]] as const) {
+                if (point) marker.setLngLat([point.lon, point.lat]).addTo(map);
+                else marker.remove();
+            }
+        },
+        setHighlights(next) {
+            targets = next;
+            applyColours();
+        },
+        flyToPoint(point) {
+            map.flyTo({
+                center: [point.lon, point.lat], zoom: Math.max(map.getZoom(), 17.5),
+                pitch: Math.max(map.getPitch(), 50), bearing: map.getBearing(), animate: motion()
+            });
+        },
+        flyToBounds(points, padding, maxZoom = 18.5) {
+            if (!points.length) return;
+            const bounds = new maplibregl.LngLatBounds();
+            for (const [lat, lng] of points) bounds.extend([lng, lat]);
+            const bearing = map.getBearing();
+            const camera = map.cameraForBounds(bounds, { padding, bearing, maxZoom });
+            if (!camera) return;
+            // cameraForBounds fits a flat view; tilted, the near half grows, so back off.
+            map.flyTo({ ...camera, zoom: Math.min((camera.zoom ?? map.getZoom()) - 0.8, maxZoom), pitch: 45, bearing, animate: motion() });
+        }
+    };
+}

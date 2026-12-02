@@ -2,6 +2,7 @@ import { createSubMap } from './sub-map.mjs';
 import { createCscMap } from './csc-map.mjs';
 import { createUcommMap } from './ucomm-map.mjs';
 import { requestCampusRoute } from './route-client.mjs';
+import { toPadding } from './map3d-data.mjs';
 const centerLimit = L.latLngBounds([53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
 [53.5310, -113.5150] // Northeast corner (Saskatchewan Dr / 112 St)
 ).pad(0.2); // campus + a bit extra; applies to the center so it never changes with zoom
@@ -61,21 +62,20 @@ let requestVersion = 0;
 let lastVisKey = '';
 let stepRows = [];
 let returnRow = null;
+/** The 3D view, created (and three.js downloaded) on the first switch to 3D. */
+let view3d = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
-const startIcon = L.divIcon({
-    className: 'selection-marker', iconSize: [26, 26], iconAnchor: [13, 13],
-    html: '<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">'
-        + '<circle cx="13" cy="13" r="10.5" fill="#fff" stroke="#fff" stroke-width="2"/>'
-        + '<circle cx="13" cy="13" r="8" fill="#fff" stroke="#1b6b4b" stroke-width="3.5"/>'
-        + '<circle cx="13" cy="13" r="3.5" fill="#1b6b4b"/></svg>'
-});
-const endIcon = L.divIcon({
-    className: 'selection-marker', iconSize: [34, 44], iconAnchor: [17, 42],
-    html: '<svg width="34" height="44" viewBox="0 0 36 46" aria-hidden="true">'
-        + '<path d="M18 2C10 2 4 8 4 16c0 10 14 26 14 26s14-16 14-26C32 8 26 2 18 2Z" fill="#d9483b" stroke="#fff" stroke-width="2.5"/>'
-        + '<circle cx="18" cy="16" r="6" fill="#fff"/></svg>'
-});
+// Shared with the 3D map's markers.
+const START_MARKER = '<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">'
+    + '<circle cx="13" cy="13" r="10.5" fill="#fff" stroke="#fff" stroke-width="2"/>'
+    + '<circle cx="13" cy="13" r="8" fill="#fff" stroke="#1b6b4b" stroke-width="3.5"/>'
+    + '<circle cx="13" cy="13" r="3.5" fill="#1b6b4b"/></svg>';
+const END_MARKER = '<svg width="34" height="44" viewBox="0 0 36 46" aria-hidden="true">'
+    + '<path d="M18 2C10 2 4 8 4 16c0 10 14 26 14 26s14-16 14-26C32 8 26 2 18 2Z" fill="#d9483b" stroke="#fff" stroke-width="2.5"/>'
+    + '<circle cx="18" cy="16" r="6" fill="#fff"/></svg>';
+const startIcon = L.divIcon({ className: 'selection-marker', iconSize: [26, 26], iconAnchor: [13, 13], html: START_MARKER });
+const endIcon = L.divIcon({ className: 'selection-marker', iconSize: [34, 44], iconAnchor: [17, 42], html: END_MARKER });
 map.createPane('routes');
 map.getPane('routes').style.zIndex = '450';
 for (const create of [createSubMap, createCscMap, createUcommMap]) {
@@ -387,6 +387,7 @@ function renderRoute() {
     }
     updateSteps();
     updateClear();
+    sync3d();
 }
 function setStatus(message, isError = false) {
     const status = el('routeStatus');
@@ -430,7 +431,7 @@ function buildSteps(result) {
         const button = document.createElement('button');
         button.className = 'route-step';
         button.textContent = `${arrowOf(transition)} ${transition.stairName} · ${building.floorName(transition.from)} → ${building.floorName(transition.to)}`;
-        button.onclick = () => building.focusPoint(transition.to, transition.toLat, transition.toLon);
+        button.onclick = () => in2d(() => building.focusPoint(transition.to, transition.toLat, transition.toLon));
         container.appendChild(button);
         stepRows.push({ transition, building, button });
     }
@@ -440,7 +441,7 @@ function buildSteps(result) {
         const button = document.createElement('button');
         button.className = 'route-return';
         button.textContent = `Return to ${building.floorName(floor)}`;
-        button.onclick = () => building.focusPoint(floor, point.lat, point.lon);
+        button.onclick = () => in2d(() => building.focusPoint(floor, point.lat, point.lon));
         container.appendChild(button);
         returnRow = { button, building, floor };
     }
@@ -614,7 +615,10 @@ async function calculateRoute() {
             throw new Error('No mapped route found.');
         buildSteps(routeResult);
         setStatus('');
-        frameRoute(routeResult, startBuilding, endBuilding);
+        if (view3d?.visible)
+            frame3d(routeResult);
+        else
+            frameRoute(routeResult, startBuilding, endBuilding);
         renderRoute();
     }
     catch (error) {
@@ -656,6 +660,8 @@ function selectPoint(point) {
         el('endLoc').value = '';
         clearSteps();
         renderRoute();
+        if (view3d?.visible)
+            view3d.flyToPoint(point);
     }
     else {
         endPoint = point;
@@ -674,15 +680,84 @@ function clearAll() {
     setStatus('');
     renderRoute();
 }
-map.on('click', (event) => {
+function clickAt(lat, lng) {
     try {
-        const building = indoorBuildings.find(item => item.contains(event.latlng.lat, event.latlng.lng));
-        selectPoint(building ? building.click(event.latlng.lat, event.latlng.lng) : { lat: event.latlng.lat, lon: event.latlng.lng });
+        const building = indoorBuildings.find(item => item.contains(lat, lng));
+        selectPoint(building ? building.click(lat, lng) : { lat, lon: lng });
     }
     catch (error) {
         setStatus(error instanceof Error ? error.message : 'Select a room or an open indoor area.', true);
     }
-});
+}
+map.on('click', (event) => clickAt(event.latlng.lat, event.latlng.lng));
+/** Mirror the route, markers and start/destination buildings into the 3D view. */
+function sync3d() {
+    if (!view3d)
+        return;
+    view3d.setRoute((routeResult?.segments ?? []).map(segment => smoothCoords(segment.coords, segment.floor != null ? 1.0 : 3.5)));
+    view3d.setMarkers(startPoint, endPoint);
+    const target = (point) => point && { lat: point.lat, lon: point.lon, name: buildingFor(point)?.buildingName ?? point.name };
+    view3d.setHighlights({ start: target(startPoint), end: target(endPoint) });
+}
+function frame3d(result) {
+    view3d?.flyToBounds(result.segments.flatMap(segment => segment.coords), toPadding(fitPadding(false)), 18);
+}
+const toggle3d = el('toggle3d');
+function updateToggle(on) {
+    toggle3d.setAttribute('aria-pressed', String(on));
+    toggle3d.title = on ? 'Back to the 2D map' : 'Show 3D buildings';
+}
+async function load3d() {
+    const { createMap3d } = await import('./map3d.mjs');
+    return createMap3d({
+        container: el('map3d'),
+        campusBounds: { west: centerLimit.getWest(), south: centerLimit.getSouth(), east: centerLimit.getEast(), north: centerLimit.getNorth() },
+        indoorNames: indoorBuildings.map(building => building.buildingName),
+        markerHtml: { start: START_MARKER, end: END_MARKER },
+        // The same effect as clicking a building outline in 2D.
+        onSelectBuilding: (name, at) => selectPoint(resolveName(name) ?? { lat: at.lat, lon: at.lng, name }),
+        // Floor plans are 2D-only, so ground clicks are plain campus points.
+        onSelectPoint: at => selectPoint({ lat: at.lat, lon: at.lng })
+    });
+}
+/** Switch between the Leaflet map and the 3D view, carrying the view across.
+ *  Leaving 3D is synchronous so callers can act on the 2D map right after. */
+async function set3d(on) {
+    if (on === Boolean(view3d?.visible))
+        return;
+    if (!on) {
+        const view = view3d.hide();
+        document.body.classList.remove('is-3d');
+        map.setView([view.lat, view.lng], view.zoom, { animate: false });
+        updateToggle(false);
+        return;
+    }
+    toggle3d.disabled = true;
+    try {
+        view3d ??= await load3d();
+        document.body.classList.add('is-3d');
+        sync3d();
+        const center = map.getCenter();
+        view3d.show({ lat: center.lat, lng: center.lng, zoom: map.getZoom() });
+        updateToggle(true);
+    }
+    catch (error) {
+        console.error(error);
+        el('map3d').hidden = true;
+        document.body.classList.remove('is-3d');
+        setStatus('The 3D view could not be started in this browser.', true);
+    }
+    finally {
+        toggle3d.disabled = false;
+    }
+}
+/** Floor plans only exist in 2D: leave 3D before showing one. */
+function in2d(action) {
+    if (view3d?.visible)
+        void set3d(false);
+    action();
+}
+toggle3d.onclick = () => void set3d(!view3d?.visible);
 // Plans fade in and out with zoom; redraw the route only when that or a floor changed.
 map.on('zoomend moveend', () => {
     syncEntrances();
@@ -740,6 +815,6 @@ for (const [id, name] of [['jumpSub', "Students' Union Building"], ['jumpCsc', '
     const building = indoorBuildings.find(item => item.buildingName === name);
     const button = el(id);
     button.hidden = !building;
-    button.onclick = () => building?.focus();
+    button.onclick = () => in2d(() => building?.focus());
 }
 updateClear();
