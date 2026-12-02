@@ -9,6 +9,7 @@ import { attachRotateGesture } from './rotate-gesture.mjs';
 import { createCompass } from './compass.mjs';
 import { glideDuration } from './glide.mjs';
 import { badgeHtml, OVERLAY_STYLES, styleBasemapPois } from './poi-icons.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails } from './street-details.mjs';
 const centerLimit = L.latLngBounds([53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
 [53.5310, -113.5150] // Northeast corner (Saskatchewan Dr / 112 St)
 ).pad(0.2); // campus + a bit extra; applies to the center so it never changes with zoom
@@ -73,6 +74,7 @@ const addFallbackTiles = () => L.tileLayer('https://server.arcgisonline.com/ArcG
 }).addTo(map);
 let glMap2d = null;
 let glMap2dLoaded = false;
+let streetDetails2d = null;
 const baseFilters2d = new Map();
 const labelFilters = defaultLabelFilters();
 /** The 2D map's bearing, in MapLibre's sense (leaflet-rotate turns the other way). */
@@ -124,6 +126,9 @@ if (maplibreGL) {
         // Leaflet hands the view back at zoomend; never let a late frame override it.
         map.on('zoomend', () => cancelAnimationFrame(glZoomFrame));
         glMap2d = glLayer.getMaplibreMap?.() ?? glLayer._glMap ?? null;
+        if (glMap2d) {
+            streetDetails2d = installStreetDetails(glMap2d);
+        }
         glMap2d?.once?.('style.load', () => {
             glMap2dLoaded = true;
             styleBasemapPois(glMap2d);
@@ -282,6 +287,9 @@ let returnRow = null;
 /** The 3D view, created (and three.js downloaded) on the first switch to 3D. */
 let view3d = null;
 let entrances3d = null;
+/** High-zoom campus street details shared between the 2D and 3D MapLibre maps. */
+let streetDetailsData = null;
+let lrtDetailsData = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -461,6 +469,22 @@ function resolveName(name) {
     const location = locations[name];
     return location ? { lat: location[0], lon: location[1], name } : null;
 }
+fetch('/campus-lrt.geojson')
+    .then(res => (res.ok ? res.json() : null))
+    .then(raw => {
+    if (!raw)
+        return;
+    lrtDetailsData = buildLrtDetails(raw);
+    if (streetDetailsData) {
+        streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+        streetDetails2d?.setData(streetDetailsData);
+        view3d?.setStreetData(streetDetailsData);
+    }
+    else {
+        streetDetails2d?.setLrtData(lrtDetailsData);
+    }
+})
+    .catch((error) => console.warn('LRT track details skipped:', error));
 fetch('/map.geojson')
     .then(res => {
     if (!res.ok)
@@ -481,6 +505,11 @@ fetch('/map.geojson')
 })
     .then((data) => {
     indoorBuildings.forEach(building => building.setFootprints(data.features));
+    streetDetailsData = buildStreetDetails(data);
+    if (lrtDetailsData)
+        streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+    streetDetails2d?.setData(streetDetailsData);
+    view3d?.setStreetData(streetDetailsData);
     const mapped = new Set(indoorBuildings.map(building => building.buildingName));
     entrances3d = entrancesGeoJSON(data.features);
     view3d?.setEntrances(entrances3d);
@@ -989,6 +1018,8 @@ async function load3d() {
     if (entrances3d)
         view.setEntrances(entrances3d);
     view.setLabelFilters({ ...labelFilters });
+    if (streetDetailsData)
+        view.setStreetData(streetDetailsData);
     return view;
 }
 /** Leaflet shows any zoom within its zoom limits. */

@@ -5,6 +5,7 @@ import { requestCampusRoute } from './route-client.mjs';
 import type { CampusRoute } from './route-client.mjs';
 import type { IndoorBuilding, IndoorOption, RouteResult, RouteSegment, RouteTransition, SelectedPoint } from './indoor-building.mjs';
 import type * as GeoJSON from 'geojson';
+import type { Map as MaplibreMap } from 'maplibre-gl';
 import { toPadding } from './map3d-data.mjs';
 import type { Map3d } from './map3d.mjs';
 import {
@@ -18,6 +19,8 @@ import { createCompass } from './compass.mjs';
 import { glideDuration } from './glide.mjs';
 import { badgeHtml, OVERLAY_STYLES, styleBasemapPois } from './poi-icons.mjs';
 import type { StylableMaplibreMap } from './poi-icons.mjs';
+import { buildLrtDetails, buildStreetDetails, installStreetDetails } from './street-details.mjs';
+import type { LrtDetailsData, StreetDetailsController, StreetDetailsData } from './street-details.mjs';
 
 const centerLimit = L.latLngBounds(
     [53.5170, -113.5350], // Southwest corner (University Ave / 116 St)
@@ -103,13 +106,13 @@ type GlMap2d = FilterableMaplibreMap & {
 };
 let glMap2d: GlMap2d | null = null;
 let glMap2dLoaded = false;
+let streetDetails2d: StreetDetailsController | null = null;
 const baseFilters2d = new Map<string, unknown>();
 const labelFilters: LabelFilterState = defaultLabelFilters();
 
 /** The 2D map's bearing, in MapLibre's sense (leaflet-rotate turns the other way). */
 const bearing2d = (): number => -(map.getBearing?.() ?? 0);
 const setBearing2d = (bearing: number): void => map.setBearing?.(-bearing);
-
 const maplibreGL = (L as unknown as { maplibreGL?: (options: Record<string, unknown>) => L.Layer }).maplibreGL;
 if (maplibreGL) {
     try {
@@ -158,6 +161,9 @@ if (maplibreGL) {
         // Leaflet hands the view back at zoomend; never let a late frame override it.
         map.on('zoomend', () => cancelAnimationFrame(glZoomFrame));
         glMap2d = glLayer.getMaplibreMap?.() ?? glLayer._glMap ?? null;
+        if (glMap2d) {
+            streetDetails2d = installStreetDetails(glMap2d as unknown as MaplibreMap);
+        }
         glMap2d?.once?.('style.load', () => {
             glMap2dLoaded = true;
             styleBasemapPois(glMap2d as unknown as StylableMaplibreMap);
@@ -321,6 +327,9 @@ let returnRow: { button: HTMLButtonElement; building: IndoorBuilding; floor: num
 /** The 3D view, created (and three.js downloaded) on the first switch to 3D. */
 let view3d: Map3d | null = null;
 let entrances3d: GeoJSON.FeatureCollection<GeoJSON.Point> | null = null;
+/** High-zoom campus street details shared between the 2D and 3D MapLibre maps. */
+let streetDetailsData: StreetDetailsData | null = null;
+let lrtDetailsData: LrtDetailsData | null = null;
 const routeLayer = L.layerGroup().addTo(map);
 const markerLayer = L.layerGroup().addTo(map);
 // Shared with the 3D map's markers.
@@ -494,6 +503,21 @@ function resolveName(name: string): SelectedPoint | null {
     return location ? { lat: location[0], lon: location[1], name } : null;
 }
 
+fetch('/campus-lrt.geojson')
+    .then(res => (res.ok ? res.json() as Promise<GeoJSON.FeatureCollection> : null))
+    .then(raw => {
+        if (!raw) return;
+        lrtDetailsData = buildLrtDetails(raw);
+        if (streetDetailsData) {
+            streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+            streetDetails2d?.setData(streetDetailsData);
+            view3d?.setStreetData(streetDetailsData);
+        } else {
+            streetDetails2d?.setLrtData(lrtDetailsData);
+        }
+    })
+    .catch((error: unknown) => console.warn('LRT track details skipped:', error));
+
 fetch('/map.geojson')
     .then(res => {
         if (!res.ok) throw new Error(`Map data failed to load (${res.status})`);
@@ -512,6 +536,10 @@ fetch('/map.geojson')
     })
     .then((data: GeoJSON.FeatureCollection) => {
         indoorBuildings.forEach(building => building.setFootprints(data.features));
+        streetDetailsData = buildStreetDetails(data);
+        if (lrtDetailsData) streetDetailsData = { ...streetDetailsData, ...lrtDetailsData };
+        streetDetails2d?.setData(streetDetailsData);
+        view3d?.setStreetData(streetDetailsData);
         const mapped = new Set(indoorBuildings.map(building => building.buildingName));
         entrances3d = entrancesGeoJSON(data.features);
         view3d?.setEntrances(entrances3d);
@@ -999,6 +1027,7 @@ async function load3d(): Promise<Map3d> {
     });
     if (entrances3d) view.setEntrances(entrances3d);
     view.setLabelFilters({ ...labelFilters });
+    if (streetDetailsData) view.setStreetData(streetDetailsData);
     return view;
 }
 
