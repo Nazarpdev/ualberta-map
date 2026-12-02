@@ -1,11 +1,17 @@
-/** The 3D campus view: a MapLibre map (pitch/rotate) with the real building
- *  meshes drawn by three.js in a custom layer. Loaded on demand by map.ts. */
+/** The 3D campus view: a MapLibre map (pitch/rotate) with real DEM terrain,
+ *  upgraded architectural campus building meshes, 3D elevated glass pedways,
+ *  and sculpted species-accurate instanced 3D trees drawn by three.js in a
+ *  custom layer. Loaded on demand by map.ts. */
 import * as THREE from 'three';
-import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map as MaplibreMap, MapMouseEvent } from 'maplibre-gl';
+import type { CustomLayerInterface, CustomRenderMethodInput, GeoJSONSource, Map as MaplibreMap } from 'maplibre-gl';
 import {
     buildPedwaysGeometry, clampCenter, computeSmoothNormals, leafletToMaplibre, maplibreToLeaflet, normalizeName, parseCampusBuildings, routeGeoJSON
 } from './map3d-data.mjs';
-import type { Bounds, CampusBuilding, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
+import type { Bounds, CampusBuilding, CampusPedway, LeafletView, RawCampusBuildings } from './map3d-data.mjs';
+import { parseCampusTrees } from './trees3d-data.mjs';
+import type { RawCampusTrees } from './trees3d-data.mjs';
+import { createCampusTreesLayer } from './trees3d.mjs';
+import type { CampusTreesLayer } from './trees3d.mjs';
 
 export type { LeafletView } from './map3d-data.mjs';
 export interface LatLon { lat: number; lon: number }
@@ -24,6 +30,7 @@ export interface Map3dOptions {
     onSelectBuilding(name: string, lngLat: { lat: number; lng: number }): void;
     onSelectPoint(lngLat: { lat: number; lng: number }): void;
     dataUrl?: string;
+    treesUrl?: string;
     styleUrl?: string;
 }
 
@@ -52,7 +59,19 @@ export interface Map3d {
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
 const DATA_URL = '/3d/campus-buildings.json';
+const TREES_URL = '/3d/campus-trees.json';
+const TERRAIN_SOURCE = 'terrain-dem';
+const TERRAIN_TILES = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'];
+// Keep DEM tile requests bounded to greater Edmonton while covering the full 3D horizon.
+// maxzoom 14 (~5.6 m/px at 53.5 deg N) already exceeds the ~20-30 m underlying DEM resolution
+// and cuts DEM tile fetches/decoding/GPU textures by 4x compared to z15.
+const TERRAIN_MAX_ZOOM = 14;
+const TERRAIN_BOUNDS: [number, number, number, number] = [-113.65, 53.45, -113.40, 53.60];
+const ELEV_EPSILON = 0.05;
+const ELEV_SYNC_THROTTLE_MS = 350;
+const ELEV_REFINE_THROTTLE_MS = 1200;
 const ROUTE_COLOR = '#1b6b4b';
+const ROUTE_HIDDEN_OPACITY = 0.55;
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' } as const;
 const ROOF_COLORS = { base: '#cfc7bc', indoor: '#a9ccb4', start: '#2c7754', end: '#b5362c' } as const;
 const PEDWAY_SHELL_COLOR = '#e4dfd6';
@@ -63,21 +82,49 @@ const PEDWAY_RIB_COLOR = 0x354d42;
 const PEDWAY_RIB_OPACITY = 0.42;
 const HOVER_EMISSIVE = 0x303030;
 const EDGE_OPACITY = 0.25;
-const SHADOW_OPACITY = 0.22;
-const SUN_DIR = new THREE.Vector3(-0.45, -0.7, 1).normalize();
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
 const ENTER_MS = 900, FLATTEN_MS = 800, FADE_OUT_MS = 450, FADE_MS = 250;
 /** One curve for both the camera and the buildings, so they move together. */
 const ease = (t: number): number => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
-const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v3';
+const BUILDING_SHADER_CACHE_KEY = () => 'campus-building-std-v4';
 
 interface BuildingUniforms {
     uRoofColor: { value: THREE.Color };
     uBuildingHeight: { value: number };
 }
-interface BuildingMesh { data: CampusBuilding; mesh: THREE.Mesh; material: THREE.MeshStandardMaterial; uniforms: BuildingUniforms; indoor: boolean; key: string }
+interface BuildingMesh {
+    data: CampusBuilding;
+    mesh: THREE.Mesh;
+    edges: THREE.LineSegments;
+    material: THREE.MeshStandardMaterial;
+    uniforms: BuildingUniforms;
+    localBox: THREE.Box3;
+    worldBox: THREE.Box3;
+    indoor: boolean;
+    key: string;
+    samplePoints: [number, number][];
+    groundZ: number;
+    resolved: boolean;
+}
+interface PedwayElevationSlice {
+    samplePoints: [number, number][];
+    shellStart: number;
+    shellEnd: number;
+    glassStart: number;
+    glassEnd: number;
+    ribStart: number;
+    ribEnd: number;
+    groundZ: number;
+    resolved: boolean;
+}
 interface Hit { building: BuildingMesh; lngLat: { lat: number; lng: number } }
+
+interface FastTerrainInternals {
+    terrain?: {
+        getElevationForLngLatZoom?: (lngLat: maplibregl.LngLat, zoom: number) => number;
+    };
+}
 
 function createBuildingMaterial(uCameraPos: { value: THREE.Vector3 }, uniforms: BuildingUniforms): THREE.MeshStandardMaterial {
     const material = new THREE.MeshStandardMaterial({
@@ -107,7 +154,10 @@ vModelPos = transformed;
 float bldgNormLen = length(objectNormal);
 vModelNormal = bldgNormLen > 1e-6 ? objectNormal / bldgNormLen : vec3(0.0, 0.0, 1.0);
 vAo = aAo;`)
-            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+            .replace(
+                'vViewPosition = - mvPosition.xyz;',
+                'vViewPosition = uCameraPos - ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;'
+            );
 
         shader.fragmentShader = shader.fragmentShader
             .replace('#include <common>', `#include <common>
@@ -156,7 +206,7 @@ function createPedwayShellMaterial(uCameraPos: { value: THREE.Vector3 }): THREE.
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1
     });
-    material.customProgramCacheKey = () => 'campus-pedway-shell-v1';
+    material.customProgramCacheKey = () => 'campus-pedway-shell-v2';
     material.onBeforeCompile = shader => {
         shader.uniforms.uCameraPos = uCameraPos;
         shader.uniforms.uPedwayRoofColor = uPedwayRoofColor;
@@ -168,7 +218,10 @@ varying vec3 vModelNormal;`)
             .replace('#include <begin_vertex>', `#include <begin_vertex>
 float pedwayNormLen = length(objectNormal);
 vModelNormal = pedwayNormLen > 1e-6 ? objectNormal / pedwayNormLen : vec3(0.0, 0.0, 1.0);`)
-            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+            .replace(
+                'vViewPosition = - mvPosition.xyz;',
+                'vViewPosition = uCameraPos - ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;'
+            );
 
         shader.fragmentShader = shader.fragmentShader
             .replace('#include <common>', `#include <common>
@@ -197,15 +250,96 @@ function createPedwayGlassMaterial(uCameraPos: { value: THREE.Vector3 }): THREE.
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1
     });
-    material.customProgramCacheKey = () => 'campus-pedway-glass-v1';
+    material.customProgramCacheKey = () => 'campus-pedway-glass-v2';
     material.onBeforeCompile = shader => {
         shader.uniforms.uCameraPos = uCameraPos;
         shader.vertexShader = shader.vertexShader
             .replace('#include <common>', `#include <common>
 uniform vec3 uCameraPos;`)
-            .replace('vViewPosition = - mvPosition.xyz;', 'vViewPosition = uCameraPos - transformed;');
+            .replace(
+                'vViewPosition = - mvPosition.xyz;',
+                'vViewPosition = uCameraPos - ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;'
+            );
     };
     return material;
+}
+
+/** Build a dashed ground-hugging ribbon geometry for the occluded/indoor route overlay
+ *  inside Three.js so MapLibre never splits its RenderToTexture pass into a 2nd stack. */
+function buildDashedRouteGeometry(
+    lines: [number, number][][],
+    toModel: (lng: number, lat: number) => THREE.Vector2,
+    sampleElev: (lon: number, lat: number) => number | null
+): THREE.BufferGeometry | null {
+    const verts: number[] = [];
+    const dashLen = 2.4;
+    const gapLen = 2.4;
+    const cycle = dashLen + gapLen;
+    const halfWidth = 0.85;
+
+    for (const line of lines) {
+        if (line.length < 2) continue;
+        const pts: { x: number; y: number; z: number }[] = [];
+        for (const [lat, lng] of line) {
+            const m = toModel(lng, lat);
+            const z = (sampleElev(lng, lat) ?? 0) + 0.45;
+            pts.push({ x: m.x, y: m.y, z });
+        }
+
+        let phase = 0;
+        for (let i = 0; i < pts.length - 1; i++) {
+            const a = pts[i];
+            const b = pts[i + 1];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const dz = b.z - a.z;
+            const segLen = Math.hypot(dx, dy);
+            if (segLen < 1e-3) continue;
+            const nx = (-dy / segLen) * halfWidth;
+            const ny = (dx / segLen) * halfWidth;
+
+            let dist = 0;
+            while (dist < segLen) {
+                const mod = phase % cycle;
+                const inDash = mod < dashLen;
+                const step = Math.min(segLen - dist, inDash ? dashLen - mod : cycle - mod);
+                if (inDash && step > 0.05) {
+                    const t0 = dist / segLen;
+                    const t1 = (dist + step) / segLen;
+                    const x0 = a.x + dx * t0, y0 = a.y + dy * t0, z0 = a.z + dz * t0;
+                    const x1 = a.x + dx * t1, y1 = a.y + dy * t1, z1 = a.z + dz * t1;
+                    verts.push(
+                        x0 - nx, y0 - ny, z0,
+                        x0 + nx, y0 + ny, z0,
+                        x1 + nx, y1 + ny, z1,
+                        x0 - nx, y0 - ny, z0,
+                        x1 + nx, y1 + ny, z1,
+                        x1 - nx, y1 - ny, z1
+                    );
+                }
+                dist += step;
+                phase += step;
+            }
+        }
+    }
+
+    if (!verts.length) return null;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geom.computeBoundingSphere();
+    return geom;
+}
+
+function concatFloat32(arrays: Float32Array[]): Float32Array {
+    let total = 0;
+    for (const arr of arrays) total += arr.length;
+    const out = new Float32Array(total);
+    let offset = 0;
+    for (const arr of arrays) {
+        out.set(arr, offset);
+        offset += arr.length;
+    }
+    return out;
 }
 
 export function createMap3d(options: Map3dOptions): Map3d {
@@ -221,6 +355,9 @@ export function createMap3d(options: Map3dOptions): Map3d {
         center: [(campusBounds.west + campusBounds.east) / 2, (campusBounds.south + campusBounds.north) / 2],
         zoom: 15,
         minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, maxPitch: 70,
+        // Disable 300ms symbol-fade repaint storms during pan/zoom and cap extreme >2x DPR fillrate.
+        fadeDuration: 0,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         canvasContextAttributes: { antialias: true },
         attributionControl: { compact: true }
     });
@@ -231,6 +368,10 @@ export function createMap3d(options: Map3dOptions): Map3d {
         const center = map.getCenter().toArray() as [number, number];
         const clamped = clampCenter(center, campusBounds);
         if (clamped[0] !== center[0] || clamped[1] !== center[1]) map.jumpTo({ center: clamped });
+        if (terrainActive && pendingSyncAfterMove) {
+            pendingSyncAfterMove = false;
+            scheduleElevationSync(pendingForceRefine);
+        }
     });
 
     const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -243,15 +384,9 @@ export function createMap3d(options: Map3dOptions): Map3d {
     hemi.position.set(0, 0, 1); // model space is z-up
     const sun = new THREE.DirectionalLight(0xfff7eb, 2.05);
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
-    sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.bias = -0.0002;
-    sun.shadow.normalBias = 0.05;
-    sun.shadow.camera.up.set(0, 0, 1);
     const fill = new THREE.DirectionalLight(0xdbe7f6, 0.42);
     fill.position.set(0.55, 0.65, 0.6);
-    fill.castShadow = false;
-    scene.add(hemi, sun, sun.target, fill);
+    scene.add(hemi, sun, fill);
 
     const edgeGroup = new THREE.Group();
     edgeGroup.renderOrder = 2;
@@ -265,15 +400,6 @@ export function createMap3d(options: Map3dOptions): Map3d {
     });
     scene.add(edgeGroup);
 
-    const shadowMaterial = new THREE.ShadowMaterial({
-        color: 0x1a1e24,
-        opacity: 0,
-        transparent: true,
-        depthWrite: false
-    });
-    let shadowCatcher: THREE.Mesh | null = null;
-    let shadowDirty = false;
-
     const pedwayShellMaterial = createPedwayShellMaterial(uCameraPos);
     const pedwayGlassMaterial = createPedwayGlassMaterial(uCameraPos);
     const pedwayRibMaterial = new THREE.LineBasicMaterial({
@@ -286,10 +412,26 @@ export function createMap3d(options: Map3dOptions): Map3d {
     let pedwayShellMesh: THREE.Mesh | null = null;
     let pedwayGlassMesh: THREE.Mesh | null = null;
     let pedwayRibLines: THREE.LineSegments | null = null;
+    const pedwaySlices: PedwayElevationSlice[] = [];
+
+    const routeOverlayMaterial = new THREE.MeshBasicMaterial({
+        color: ROUTE_COLOR,
+        transparent: true,
+        opacity: 0,
+        depthTest: false,
+        depthWrite: false,
+        side: THREE.DoubleSide
+    });
+    let routeOverlayMesh: THREE.Mesh | null = null;
+    let routeLines: [number, number][][] = [];
 
     const buildings: BuildingMesh[] = [];
+    const meshToBuilding = new Map<THREE.Object3D, BuildingMesh>();
+    let treesLayer: CampusTreesLayer | null = null;
+    let pendingTrees: RawCampusTrees | null = null;
     const modelMatrix = new THREE.Matrix4();
-    /** Building opacity: 0 invisible, 1 solid. */
+    const modelScale = new THREE.Vector3();
+    /** Building, pedway & tree opacity: 0 invisible, 1 solid. */
     let opacity = 0;
     // While fading, a depth-only pass first, so only the front-most surfaces
     // blend (otherwise back walls show through front walls mid-fade).
@@ -303,6 +445,13 @@ export function createMap3d(options: Map3dOptions): Map3d {
     let origin: maplibregl.MercatorCoordinate | null = null, metre = 1;
     let renderer: THREE.WebGLRenderer | null = null;
     let haveMatrix = false;
+    let terrainActive = false;
+    let elevationSyncTimer = 0;
+    let pendingForceRefine = false;
+    let pendingSyncAfterMove = false;
+    let lastElevSyncAt = 0;
+    let lastRefinedZoom = -1;
+    let elevationsSettled = false;
 
     /** Compile every shader variant up front (while preloading, invisibly), so the
      *  first switch to 3D doesn't stall on it. */
@@ -311,62 +460,48 @@ export function createMap3d(options: Map3dOptions): Map3d {
         needsWarmUp = false;
         const sample = buildings[0].material;
         const prevEdgeVisible = edgeGroup.visible;
-        const prevShadowVisible = shadowCatcher?.visible ?? false;
         const prevPedwayShellVisible = pedwayShellMesh?.visible ?? false;
         const prevPedwayGlassVisible = pedwayGlassMesh?.visible ?? false;
         const prevPedwayRibVisible = pedwayRibLines?.visible ?? false;
+        const prevTreesVisible = treesLayer?.group.visible ?? false;
+        const prevRouteVisible = routeOverlayMesh?.visible ?? false;
         edgeGroup.visible = true;
-        if (shadowCatcher) shadowCatcher.visible = true;
         if (pedwayShellMesh) pedwayShellMesh.visible = true;
         if (pedwayGlassMesh) pedwayGlassMesh.visible = true;
         if (pedwayRibLines) pedwayRibLines.visible = true;
+        if (treesLayer) treesLayer.group.visible = true;
+        if (routeOverlayMesh) routeOverlayMesh.visible = true;
         target.resetState();
         for (const transparent of [false, true]) {
             sample.transparent = transparent;
+            sample.depthWrite = !transparent;
             sample.needsUpdate = true;
             pedwayShellMaterial.transparent = transparent;
+            pedwayShellMaterial.depthWrite = !transparent;
             pedwayShellMaterial.needsUpdate = true;
             target.compile(scene, camera);
         }
-        sample.transparent = opacity < 1;
+        const isTransparent = opacity < 0.999;
+        sample.transparent = isTransparent;
+        sample.depthWrite = !isTransparent;
         sample.needsUpdate = true;
-        pedwayShellMaterial.transparent = opacity < 1;
+        pedwayShellMaterial.transparent = isTransparent;
+        pedwayShellMaterial.depthWrite = !isTransparent;
         pedwayShellMaterial.needsUpdate = true;
         edgeGroup.visible = false;
-        if (shadowCatcher) shadowCatcher.visible = false;
         if (pedwayGlassMesh) pedwayGlassMesh.visible = false;
         if (pedwayRibLines) pedwayRibLines.visible = false;
+        if (treesLayer) treesLayer.group.visible = false;
+        if (routeOverlayMesh) routeOverlayMesh.visible = false;
         scene.overrideMaterial = depthOnly;
         target.compile(scene, camera);
         scene.overrideMaterial = null;
         edgeGroup.visible = prevEdgeVisible;
-        if (shadowCatcher) shadowCatcher.visible = prevShadowVisible;
         if (pedwayShellMesh) pedwayShellMesh.visible = prevPedwayShellVisible;
         if (pedwayGlassMesh) pedwayGlassMesh.visible = prevPedwayGlassVisible;
         if (pedwayRibLines) pedwayRibLines.visible = prevPedwayRibVisible;
-    }
-
-    function bakeShadows(gl: WebGLRenderingContext | WebGL2RenderingContext): void {
-        if (!renderer || !shadowDirty || !buildings.length) return;
-        shadowDirty = false;
-        const prevPedwayShellVisible = pedwayShellMesh?.visible ?? false;
-        if (pedwayShellMesh) pedwayShellMesh.visible = true;
-        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
-        const prevViewport = gl.getParameter(gl.VIEWPORT) as Int32Array;
-        const prevScissorTest = gl.isEnabled(gl.SCISSOR_TEST);
-        const prevScissorBox = gl.getParameter(gl.SCISSOR_BOX) as Int32Array;
-        renderer.resetState();
-        sun.updateMatrixWorld();
-        sun.target.updateMatrixWorld();
-        renderer.shadowMap.needsUpdate = true;
-        renderer.shadowMap.render([sun], scene, camera);
-        if (pedwayShellMesh) pedwayShellMesh.visible = prevPedwayShellVisible;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-        gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
-        if (prevScissorTest) gl.enable(gl.SCISSOR_TEST);
-        else gl.disable(gl.SCISSOR_TEST);
-        renderer.resetState();
+        if (treesLayer) treesLayer.group.visible = prevTreesVisible;
+        if (routeOverlayMesh) routeOverlayMesh.visible = prevRouteVisible;
     }
 
     const layer: CustomLayerInterface = {
@@ -377,48 +512,61 @@ export function createMap3d(options: Map3dOptions): Map3d {
             try {
                 renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl as WebGL2RenderingContext, antialias: true });
                 renderer.autoClear = false;
-                renderer.shadowMap.enabled = true;
-                renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-                renderer.shadowMap.autoUpdate = false;
-                renderer.shadowMap.needsUpdate = false;
             } catch (error) {
                 console.error('3D buildings need WebGL 2', error);
             }
         },
-        render(gl, args: CustomRenderMethodInput) {
-            if (renderer && needsWarmUp && buildings.length) {
-                warmUp(renderer);
-                bakeShadows(gl);
-            } else if (renderer && shadowDirty && buildings.length) {
-                bakeShadows(gl);
-            }
+        render(_gl, args: CustomRenderMethodInput) {
+            if (renderer && needsWarmUp && buildings.length) warmUp(renderer);
             if (!renderer || !origin || opacity <= 0.001) return;
+            // Match MapLibre's per-frame vertical scale (evaluated at map.getCenter().lat)
+            // so building, pedway, and tree elevations stay locked to the DEM without latitude drift.
+            const zScale = maplibregl.MercatorCoordinate.fromLngLat(map.getCenter(), 0).meterInMercatorCoordinateUnits();
+            modelScale.set(metre, -metre, zScale);
+            modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(modelScale);
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]).multiply(modelMatrix);
             camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
             const e = camera.projectionMatrixInverse.elements;
             if (Math.abs(e[11]) > 1e-12) uCameraPos.value.set(e[8] / e[11], e[9] / e[11], e[10] / e[11]);
             haveMatrix = true;
             renderer.resetState();
-            if (opacity < 1) {
+            if (opacity < 0.999) {
                 edgeGroup.visible = false;
-                if (shadowCatcher) shadowCatcher.visible = false;
                 if (pedwayGlassMesh) pedwayGlassMesh.visible = false;
                 if (pedwayRibLines) pedwayRibLines.visible = false;
+                if (treesLayer) treesLayer.group.visible = false;
+                if (routeOverlayMesh) routeOverlayMesh.visible = false;
                 scene.overrideMaterial = depthOnly;
                 renderer.render(scene, camera);
                 scene.overrideMaterial = null;
                 edgeGroup.visible = true;
-                if (shadowCatcher) shadowCatcher.visible = true;
                 if (pedwayGlassMesh) pedwayGlassMesh.visible = true;
                 if (pedwayRibLines) pedwayRibLines.visible = true;
+                if (treesLayer) treesLayer.group.visible = true;
+                if (routeOverlayMesh) routeOverlayMesh.visible = true;
             }
             renderer.render(scene, camera);
         },
         onRemove() {
-            for (const { mesh, material } of buildings) {
-                mesh.geometry.dispose();
-                material.dispose();
+            if (elevationSyncTimer) {
+                clearTimeout(elevationSyncTimer);
+                elevationSyncTimer = 0;
             }
+            if (routeOverlayMesh) {
+                scene.remove(routeOverlayMesh);
+                routeOverlayMesh.geometry.dispose();
+                routeOverlayMesh = null;
+            }
+            routeOverlayMaterial.dispose();
+            treesLayer?.dispose();
+            treesLayer = null;
+            for (const building of buildings) {
+                scene.remove(building.mesh);
+                building.mesh.geometry.dispose();
+                building.material.dispose();
+            }
+            buildings.length = 0;
+            meshToBuilding.clear();
             pedwayShellMesh?.geometry.dispose();
             pedwayShellMaterial.dispose();
             pedwayGlassMesh?.geometry.dispose();
@@ -427,10 +575,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             pedwayRibMaterial.dispose();
             for (const child of edgeGroup.children) (child as THREE.LineSegments).geometry.dispose();
             edgeMaterial.dispose();
-            shadowCatcher?.geometry.dispose();
-            shadowMaterial.dispose();
             depthOnly.dispose();
-            sun.shadow.map?.dispose();
             renderer?.dispose();
         }
     };
@@ -444,75 +589,297 @@ export function createMap3d(options: Map3dOptions): Map3d {
         return { lat: lngLat.lat, lng: lngLat.lng };
     };
 
-    function fitSunShadows(campusBox: THREE.Box3): void {
-        const center = campusBox.getCenter(new THREE.Vector3());
-        const size = campusBox.getSize(new THREE.Vector3());
-        const dist = 0.5 * size.length() * 2.5 + 300;
-        sun.target.position.set(center.x, center.y, 0);
-        sun.target.updateMatrixWorld();
-        sun.position.set(center.x, center.y, 0).addScaledVector(SUN_DIR, dist);
-        sun.updateMatrixWorld();
+    const ensureOrigin = (coords: [number, number]): void => {
+        if (origin) return;
+        origin = maplibregl.MercatorCoordinate.fromLngLat(coords, 0);
+        metre = origin.meterInMercatorCoordinateUnits();
+        // Mercator y points south; flipping it here keeps the meshes in
+        // east/north/up metres and the overall transform right-handed.
+        modelScale.set(metre, -metre, metre);
+        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(modelScale);
+    };
 
-        const shadowCam = sun.shadow.camera;
-        shadowCam.position.copy(sun.position);
-        shadowCam.lookAt(sun.target.position);
-        shadowCam.updateMatrixWorld();
-        shadowCam.matrixWorldInverse.copy(shadowCam.matrixWorld).invert();
+    // --- terrain elevation sync -----------------------------------------
+    // Create a fast per-pass sampler that avoids calling MapLibre's coveringTiles()
+    // 1,400+ times synchronously inside queryTerrainElevation().
+    const reusableLngLat = new maplibregl.LngLat(0, 0);
+    function createElevationSampler(): (lon: number, lat: number) => number | null {
+        if (!loaded || !terrainActive || !map.getTerrain()) return () => null;
+        const terrainObj = (map as unknown as FastTerrainInternals).terrain;
+        const fastLookup = terrainObj?.getElevationForLngLatZoom;
+        if (typeof fastLookup === 'function') {
+            const zoom = Math.min(TERRAIN_MAX_ZOOM, Math.max(0, Math.ceil(map.getZoom())));
+            return (lon: number, lat: number): number | null => {
+                reusableLngLat.lng = lon;
+                reusableLngLat.lat = lat;
+                const elev = fastLookup.call(terrainObj, reusableLngLat, zoom);
+                return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
+            };
+        }
+        return (lon: number, lat: number): number | null => {
+            const elev = map.queryTerrainElevation([lon, lat]);
+            return typeof elev === 'number' && Number.isFinite(elev) ? elev : null;
+        };
+    }
 
-        let minX = Infinity, maxX = -Infinity;
-        let minY = Infinity, maxY = -Infinity;
-        let minZ = Infinity, maxZ = -Infinity;
-        const corner = new THREE.Vector3();
-        for (let ix = 0; ix < 2; ix++) {
-            for (let iy = 0; iy < 2; iy++) {
-                for (let iz = 0; iz < 2; iz++) {
-                    corner.set(
-                        ix ? campusBox.max.x : campusBox.min.x,
-                        iy ? campusBox.max.y : campusBox.min.y,
-                        iz ? campusBox.max.z : campusBox.min.z
-                    ).applyMatrix4(shadowCam.matrixWorldInverse);
-                    if (corner.x < minX) minX = corner.x;
-                    if (corner.x > maxX) maxX = corner.x;
-                    if (corner.y < minY) minY = corner.y;
-                    if (corner.y > maxY) maxY = corner.y;
-                    if (corner.z < minZ) minZ = corner.z;
-                    if (corner.z > maxZ) maxZ = corner.z;
-                }
+    function computeBuildingGroundZ(
+        samplePoints: [number, number][],
+        sampleElev: (lon: number, lat: number) => number | null
+    ): { z: number; resolved: boolean } {
+        let minElev = Infinity;
+        let maxElev = -Infinity;
+        let validCount = 0;
+        for (const [lon, lat] of samplePoints) {
+            const elev = sampleElev(lon, lat);
+            // Before a DEM tile loads, MapLibre renders terrain at 0 and returns 0.
+            // Only anchor to real elevation once live DEM samples are available.
+            if (elev !== null && Math.abs(elev) > 1e-3) {
+                if (elev < minElev) minElev = elev;
+                if (elev > maxElev) maxElev = elev;
+                validCount++;
             }
         }
-        shadowCam.left = minX - 25;
-        shadowCam.right = maxX + 25;
-        shadowCam.bottom = minY - 25;
-        shadowCam.top = maxY + 25;
-        shadowCam.near = Math.max(1, -maxZ - 40);
-        shadowCam.far = -minZ + 40;
-        shadowCam.updateProjectionMatrix();
+        if (!validCount) return { z: 0, resolved: false };
+        const slopeSpan = maxElev - minElev;
+        // Small foundation skirt so downhill corners on river-valley slopes never float.
+        const skirt = Math.min(1.5, 0.35 + slopeSpan * 0.35);
+        return { z: minElev - skirt, resolved: validCount === samplePoints.length };
+    }
 
-        shadowCatcher?.geometry.dispose();
-        if (shadowCatcher) scene.remove(shadowCatcher);
-        shadowCatcher = new THREE.Mesh(
-            new THREE.PlaneGeometry(size.x + 240, size.y + 240),
-            shadowMaterial
-        );
-        shadowCatcher.position.set(center.x, center.y, 0.02);
-        shadowCatcher.receiveShadow = true;
-        shadowCatcher.castShadow = false;
-        shadowCatcher.renderOrder = 1;
-        shadowCatcher.matrixAutoUpdate = false;
-        shadowCatcher.updateMatrix();
-        shadowCatcher.updateMatrixWorld(true);
-        scene.add(shadowCatcher);
-        shadowDirty = true;
+    function computePedwayGroundZ(
+        samplePoints: [number, number][],
+        sampleElev: (lon: number, lat: number) => number | null
+    ): { z: number; resolved: boolean } {
+        let sum = 0;
+        let validCount = 0;
+        for (const [lon, lat] of samplePoints) {
+            const elev = sampleElev(lon, lat);
+            if (elev !== null && Math.abs(elev) > 1e-3) {
+                sum += elev;
+                validCount++;
+            }
+        }
+        if (!validCount) return { z: 0, resolved: false };
+        return { z: sum / validCount, resolved: validCount === samplePoints.length };
+    }
+
+    function shiftVertexZ(attr: THREE.BufferAttribute | undefined, start: number, end: number, deltaZ: number): void {
+        if (!attr || end <= start) return;
+        const arr = attr.array as Float32Array;
+        for (let i = start + 2; i < end; i += 3) arr[i] += deltaZ;
+    }
+
+    function updateRouteOverlay(sampleElev?: (lon: number, lat: number) => number | null): void {
+        if (routeOverlayMesh) {
+            scene.remove(routeOverlayMesh);
+            routeOverlayMesh.geometry.dispose();
+            routeOverlayMesh = null;
+        }
+        if (!origin || !routeLines.length) return;
+        const sampler = sampleElev ?? createElevationSampler();
+        const geom = buildDashedRouteGeometry(routeLines, toModel, sampler);
+        if (!geom) return;
+        routeOverlayMesh = new THREE.Mesh(geom, routeOverlayMaterial);
+        routeOverlayMesh.matrixAutoUpdate = false;
+        routeOverlayMesh.renderOrder = 5;
+        routeOverlayMesh.visible = opacity > 0.001;
+        routeOverlayMesh.updateMatrix();
+        scene.add(routeOverlayMesh);
+    }
+
+    function syncElevations(force = false): void {
+        if (elevationSyncTimer) {
+            clearTimeout(elevationSyncTimer);
+            elevationSyncTimer = 0;
+        }
+        pendingForceRefine = false;
+        lastElevSyncAt = performance.now();
+        if (!origin) return;
+
+        const active = loaded && terrainActive && Boolean(map.getTerrain());
+        const sampleElev = createElevationSampler();
+        let changed = false;
+        let unresolved = 0;
+
+        for (const building of buildings) {
+            if (!active) {
+                building.resolved = false;
+                if (Math.abs(building.groundZ) <= ELEV_EPSILON) continue;
+                building.groundZ = 0;
+                building.mesh.position.z = 0;
+                building.mesh.updateMatrix();
+                building.mesh.updateMatrixWorld(true);
+                building.edges.position.z = 0;
+                building.edges.updateMatrix();
+                building.edges.updateMatrixWorld(true);
+                building.worldBox.copy(building.localBox);
+                changed = true;
+                continue;
+            }
+            if (!force && building.resolved) continue;
+            const sampled = computeBuildingGroundZ(building.samplePoints, sampleElev);
+            if (sampled.resolved) building.resolved = true;
+            else unresolved++;
+            if (sampled.z === 0 && !sampled.resolved) continue;
+            if (Math.abs(sampled.z - building.groundZ) <= ELEV_EPSILON) continue;
+            building.groundZ = sampled.z;
+            building.mesh.position.z = sampled.z;
+            building.mesh.updateMatrix();
+            building.mesh.updateMatrixWorld(true);
+            building.edges.position.z = sampled.z;
+            building.edges.updateMatrix();
+            building.edges.updateMatrixWorld(true);
+            building.worldBox.copy(building.localBox);
+            building.worldBox.min.z += sampled.z;
+            building.worldBox.max.z += sampled.z;
+            changed = true;
+        }
+
+        // Shift each elevated pedway's vertex slice inside the 3 merged buffers so all
+        // 27 skybridges stay locked to local terrain elevation in just 3 draw calls.
+        let pedwaysChanged = false;
+        const shellAttr = pedwayShellMesh?.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+        const glassAttr = pedwayGlassMesh?.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+        const ribAttr = pedwayRibLines?.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+        for (const slice of pedwaySlices) {
+            if (!active) {
+                slice.resolved = false;
+                if (Math.abs(slice.groundZ) <= ELEV_EPSILON) continue;
+                const delta = -slice.groundZ;
+                slice.groundZ = 0;
+                shiftVertexZ(shellAttr, slice.shellStart, slice.shellEnd, delta);
+                shiftVertexZ(glassAttr, slice.glassStart, slice.glassEnd, delta);
+                shiftVertexZ(ribAttr, slice.ribStart, slice.ribEnd, delta);
+                pedwaysChanged = true;
+                continue;
+            }
+            if (!force && slice.resolved) continue;
+            const sampled = computePedwayGroundZ(slice.samplePoints, sampleElev);
+            if (sampled.resolved) slice.resolved = true;
+            else unresolved++;
+            if (sampled.z === 0 && !sampled.resolved) continue;
+            if (Math.abs(sampled.z - slice.groundZ) <= ELEV_EPSILON) continue;
+            const delta = sampled.z - slice.groundZ;
+            slice.groundZ = sampled.z;
+            shiftVertexZ(shellAttr, slice.shellStart, slice.shellEnd, delta);
+            shiftVertexZ(glassAttr, slice.glassStart, slice.glassEnd, delta);
+            shiftVertexZ(ribAttr, slice.ribStart, slice.ribEnd, delta);
+            pedwaysChanged = true;
+        }
+        if (pedwaysChanged) {
+            if (shellAttr && pedwayShellMesh) { shellAttr.needsUpdate = true; pedwayShellMesh.geometry.computeBoundingSphere(); }
+            if (glassAttr && pedwayGlassMesh) { glassAttr.needsUpdate = true; pedwayGlassMesh.geometry.computeBoundingSphere(); }
+            if (ribAttr && pedwayRibLines) { ribAttr.needsUpdate = true; pedwayRibLines.geometry.computeBoundingSphere(); }
+            changed = true;
+        }
+
+        if (treesLayer) {
+            const treeRes = treesLayer.syncElevations(sampleElev, active, force);
+            if (treeRes.changed) changed = true;
+            unresolved += treeRes.unresolved;
+        }
+
+        if (routeLines.length && (changed || force)) {
+            updateRouteOverlay(sampleElev);
+        }
+
+        elevationsSettled = active && unresolved === 0 && (buildings.length > 0 || Boolean(treesLayer));
+        if (active && elevationsSettled && (force || lastRefinedZoom < 0)) {
+            lastRefinedZoom = Math.min(TERRAIN_MAX_ZOOM, Math.floor(map.getZoom()));
+        }
+        if (changed) map.triggerRepaint();
+    }
+
+    function scheduleElevationSync(force = false): void {
+        if (!terrainActive) {
+            syncElevations(false);
+            return;
+        }
+        if (!force && elevationsSettled) return;
+        if (force) pendingForceRefine = true;
+        // Never interrupt an active pan/zoom/orbit gesture with a refinement sync once settled.
+        if (elevationsSettled && map.isMoving()) {
+            pendingSyncAfterMove = true;
+            return;
+        }
+        if (elevationSyncTimer) return;
+        const minGap = pendingForceRefine ? ELEV_REFINE_THROTTLE_MS : ELEV_SYNC_THROTTLE_MS;
+        const wait = Math.max(0, minGap - (performance.now() - lastElevSyncAt));
+        elevationSyncTimer = window.setTimeout(() => {
+            elevationSyncTimer = 0;
+            const refine = pendingForceRefine;
+            pendingForceRefine = false;
+            syncElevations(refine);
+        }, wait);
+    }
+
+    function setTerrainEnabled(enabled: boolean): void {
+        terrainActive = enabled;
+        elevationsSettled = false;
+        pendingSyncAfterMove = false;
+        if (!enabled) lastRefinedZoom = -1;
+        if (!loaded) return;
+        const current = map.getTerrain();
+        if (enabled) {
+            if (!current) map.setTerrain({ source: TERRAIN_SOURCE, exaggeration: 1.0 });
+        } else if (current) {
+            map.setTerrain(null);
+        }
+        syncElevations(false);
+    }
+
+    function buildingSamplePoints(item: CampusBuilding): [number, number][] {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        const pos = item.positions;
+        for (let i = 0; i < pos.length; i += 3) {
+            const x = pos[i], y = pos[i + 1];
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+        const points: [number, number][] = [item.center];
+        if (Number.isFinite(minX) && Number.isFinite(minY)) {
+            for (const [cx, cy] of [[minX, minY], [maxX, minY], [minX, maxY], [maxX, maxY]] as const) {
+                const ll = toLngLat(cx, cy);
+                points.push([ll.lng, ll.lat]);
+            }
+        }
+        return points;
+    }
+
+    function pedwaySamplePoints(pedway: CampusPedway): [number, number][] {
+        const pts = pedway.points;
+        const first = pts[0];
+        const last = pts[pts.length - 1];
+        const mid = pts[Math.floor(pts.length / 2)];
+        const out: [number, number][] = [];
+        for (const [x, y] of [first, mid, last]) {
+            const ll = toLngLat(x, y);
+            out.push([ll.lng, ll.lat]);
+        }
+        return out;
+    }
+
+    function addTrees(raw: RawCampusTrees): void {
+        if (!origin) {
+            pendingTrees = raw;
+            return;
+        }
+        const data = parseCampusTrees(raw, message => console.warn(message));
+        if (!data.trees.length) return;
+        treesLayer?.dispose();
+        treesLayer = createCampusTreesLayer(data.trees, (lon, lat) => toModel(lon, lat));
+        treesLayer.setOpacity(opacity);
+        scene.add(treesLayer.group);
+        elevationsSettled = false;
+        syncElevations(false);
+        map.triggerRepaint();
     }
 
     function addBuildings(raw: RawCampusBuildings): void {
         const data = parseCampusBuildings(raw, message => console.warn(message));
-        origin = maplibregl.MercatorCoordinate.fromLngLat(data.origin, 0);
-        metre = origin.meterInMercatorCoordinateUnits();
-        // Mercator y points south; flipping it here keeps the meshes in
-        // east/north/up metres and the overall transform right-handed.
-        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
-        const campusBox = new THREE.Box3();
+        ensureOrigin(data.origin);
         for (const item of data.buildings) {
             const geometry = new THREE.BufferGeometry();
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
@@ -520,7 +887,8 @@ export function createMap3d(options: Map3dOptions): Map3d {
             geometry.setAttribute('aAo', new THREE.BufferAttribute(item.ao, 1, true));
             geometry.computeBoundingSphere();
             geometry.computeBoundingBox();
-            if (geometry.boundingBox) campusBox.union(geometry.boundingBox);
+            const localBox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3();
+            const worldBox = localBox.clone();
 
             const key = normalizeName(item.name);
             const uniforms: BuildingUniforms = {
@@ -530,64 +898,116 @@ export function createMap3d(options: Map3dOptions): Map3d {
             const material = createBuildingMaterial(uCameraPos, uniforms);
             const mesh = new THREE.Mesh(geometry, material);
             mesh.matrixAutoUpdate = false;
-            mesh.castShadow = true;
-            mesh.receiveShadow = false;
+            mesh.updateMatrix();
+            mesh.updateMatrixWorld(true);
             scene.add(mesh);
 
             const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgeMaterial);
             edges.matrixAutoUpdate = false;
-            edges.castShadow = false;
-            edges.receiveShadow = false;
+            edges.updateMatrix();
+            edges.updateMatrixWorld(true);
             edgeGroup.add(edges);
 
-            buildings.push({ data: item, mesh, material, uniforms, indoor: Boolean(key) && indoorKeys.has(key), key });
+            const record: BuildingMesh = {
+                data: item,
+                mesh,
+                edges,
+                material,
+                uniforms,
+                localBox,
+                worldBox,
+                indoor: Boolean(key) && indoorKeys.has(key),
+                key,
+                samplePoints: buildingSamplePoints(item),
+                groundZ: 0,
+                resolved: false
+            };
+            buildings.push(record);
+            meshToBuilding.set(mesh, record);
         }
-        const pedwaysData = buildPedwaysGeometry(data.pedways);
-        if (pedwaysData.shellPositions.length) {
+
+        // Build per-pedway slices and merge into 3 buffers so all skybridges share
+        // 3 draw calls while shifting independently onto sloped terrain.
+        const shellPosParts: Float32Array[] = [];
+        const shellNormParts: Float32Array[] = [];
+        const glassPosParts: Float32Array[] = [];
+        const glassNormParts: Float32Array[] = [];
+        const ribPosParts: Float32Array[] = [];
+        let shellOff = 0, glassOff = 0, ribOff = 0;
+        for (const pedway of data.pedways) {
+            const built = buildPedwaysGeometry([pedway]);
+            if (!built.shellPositions.length && !built.glassPositions.length && !built.ribPositions.length) continue;
+            const shellStart = shellOff;
+            shellOff += built.shellPositions.length;
+            const glassStart = glassOff;
+            glassOff += built.glassPositions.length;
+            const ribStart = ribOff;
+            ribOff += built.ribPositions.length;
+            shellPosParts.push(built.shellPositions);
+            shellNormParts.push(built.shellNormals);
+            glassPosParts.push(built.glassPositions);
+            glassNormParts.push(built.glassNormals);
+            ribPosParts.push(built.ribPositions);
+            pedwaySlices.push({
+                samplePoints: pedwaySamplePoints(pedway),
+                shellStart, shellEnd: shellOff,
+                glassStart, glassEnd: glassOff,
+                ribStart, ribEnd: ribOff,
+                groundZ: 0,
+                resolved: false
+            });
+        }
+        if (shellOff > 0) {
             const shellGeometry = new THREE.BufferGeometry();
-            shellGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.shellPositions, 3));
-            shellGeometry.setAttribute('normal', new THREE.BufferAttribute(pedwaysData.shellNormals, 3));
+            shellGeometry.setAttribute('position', new THREE.BufferAttribute(concatFloat32(shellPosParts), 3));
+            shellGeometry.setAttribute('normal', new THREE.BufferAttribute(concatFloat32(shellNormParts), 3));
             shellGeometry.computeBoundingSphere();
-            shellGeometry.computeBoundingBox();
-            if (shellGeometry.boundingBox) campusBox.union(shellGeometry.boundingBox);
 
             pedwayShellMesh = new THREE.Mesh(shellGeometry, pedwayShellMaterial);
             pedwayShellMesh.matrixAutoUpdate = false;
-            pedwayShellMesh.castShadow = true;
-            pedwayShellMesh.receiveShadow = false;
             pedwayShellMesh.renderOrder = 0;
+            pedwayShellMesh.updateMatrix();
+            pedwayShellMesh.updateMatrixWorld(true);
             scene.add(pedwayShellMesh);
         }
-        if (pedwaysData.glassPositions.length) {
+        if (glassOff > 0) {
             const glassGeometry = new THREE.BufferGeometry();
-            glassGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.glassPositions, 3));
-            glassGeometry.setAttribute('normal', new THREE.BufferAttribute(pedwaysData.glassNormals, 3));
+            glassGeometry.setAttribute('position', new THREE.BufferAttribute(concatFloat32(glassPosParts), 3));
+            glassGeometry.setAttribute('normal', new THREE.BufferAttribute(concatFloat32(glassNormParts), 3));
             glassGeometry.computeBoundingSphere();
 
             pedwayGlassMesh = new THREE.Mesh(glassGeometry, pedwayGlassMaterial);
             pedwayGlassMesh.matrixAutoUpdate = false;
-            pedwayGlassMesh.castShadow = false;
-            pedwayGlassMesh.receiveShadow = false;
             pedwayGlassMesh.renderOrder = 2;
             pedwayGlassMesh.visible = false;
+            pedwayGlassMesh.updateMatrix();
+            pedwayGlassMesh.updateMatrixWorld(true);
             scene.add(pedwayGlassMesh);
         }
-        if (pedwaysData.ribPositions.length) {
+        if (ribOff > 0) {
             const ribGeometry = new THREE.BufferGeometry();
-            ribGeometry.setAttribute('position', new THREE.BufferAttribute(pedwaysData.ribPositions, 3));
+            ribGeometry.setAttribute('position', new THREE.BufferAttribute(concatFloat32(ribPosParts), 3));
             ribGeometry.computeBoundingSphere();
 
             pedwayRibLines = new THREE.LineSegments(ribGeometry, pedwayRibMaterial);
             pedwayRibLines.matrixAutoUpdate = false;
-            pedwayRibLines.castShadow = false;
-            pedwayRibLines.receiveShadow = false;
             pedwayRibLines.renderOrder = 3;
             pedwayRibLines.visible = false;
+            pedwayRibLines.updateMatrix();
+            pedwayRibLines.updateMatrixWorld(true);
             scene.add(pedwayRibLines);
         }
-        if (!campusBox.isEmpty()) fitSunShadows(campusBox);
+
+        if (pendingTrees) {
+            const queued = pendingTrees;
+            pendingTrees = null;
+            addTrees(queued);
+        }
+        if (routeLines.length) updateRouteOverlay();
         setOpacity(opacity);
         applyColours();
+        elevationsSettled = false;
+        syncElevations(false);
         // Data that arrives after the tilt-in still fades in.
         if (shown && !fadeAnimation) { setOpacity(0); void animateOpacity(1, ENTER_MS); }
     }
@@ -595,13 +1015,21 @@ export function createMap3d(options: Map3dOptions): Map3d {
     // --- fading in and out ----------------------------------------------
     function setOpacity(value: number): void {
         opacity = value;
-        const transparent = opacity < 1;
+        const transparent = opacity < 0.999;
         for (const { material } of buildings) {
-            if (material.transparent !== transparent) { material.transparent = transparent; material.needsUpdate = true; }
+            if (material.transparent !== transparent) {
+                material.transparent = transparent;
+                material.depthWrite = !transparent;
+                material.needsUpdate = true;
+            }
             material.opacity = opacity;
         }
         const visible = opacity > 0.001;
-        if (pedwayShellMaterial.transparent !== transparent) { pedwayShellMaterial.transparent = transparent; pedwayShellMaterial.needsUpdate = true; }
+        if (pedwayShellMaterial.transparent !== transparent) {
+            pedwayShellMaterial.transparent = transparent;
+            pedwayShellMaterial.depthWrite = !transparent;
+            pedwayShellMaterial.needsUpdate = true;
+        }
         pedwayShellMaterial.opacity = opacity;
         if (pedwayShellMesh) pedwayShellMesh.visible = visible;
         pedwayGlassMaterial.opacity = PEDWAY_GLASS_OPACITY * opacity;
@@ -610,8 +1038,9 @@ export function createMap3d(options: Map3dOptions): Map3d {
         if (pedwayRibLines) pedwayRibLines.visible = visible;
         edgeMaterial.opacity = EDGE_OPACITY * opacity;
         edgeGroup.visible = visible;
-        shadowMaterial.opacity = SHADOW_OPACITY * opacity;
-        if (shadowCatcher) shadowCatcher.visible = visible;
+        routeOverlayMaterial.opacity = ROUTE_HIDDEN_OPACITY * opacity;
+        if (routeOverlayMesh) routeOverlayMesh.visible = visible;
+        treesLayer?.setOpacity(opacity);
         applyOutlineOpacity();
         map.triggerRepaint();
     }
@@ -629,12 +1058,30 @@ export function createMap3d(options: Map3dOptions): Map3d {
         if (value[0] === 'literal') return ['literal', scaleOffsets(value[1], k)];
         return value.map(item => scaleOffsets(item, k));
     };
-    function applyOutlineOpacity(): void {
+    // Quantize MapLibre paint updates during 2D<->3D fades so we don't trigger MapLibre's
+    // terrain RTT cache invalidation (`freeRtt`) 60 times/second, and hide outline layers in full 3D.
+    let lastOutlineFlat = -1;
+    let outlinesHidden = false;
+    function applyOutlineOpacity(force = false): void {
         if (!loaded) return;
-        const flat = 1 - opacity;
-        map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
-        map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
-        map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
+        const rawFlat = 1 - opacity;
+        const flat = rawFlat <= 0.001 ? 0 : rawFlat >= 0.999 ? 1 : Math.round(rawFlat * 6) / 6;
+        if (!force && flat === lastOutlineFlat) return;
+        lastOutlineFlat = flat;
+
+        const hideOutlines = flat === 0;
+        if (force || hideOutlines !== outlinesHidden) {
+            outlinesHidden = hideOutlines;
+            const vis = hideOutlines ? 'none' : 'visible';
+            map.setLayoutProperty('outlines3d-fill', 'visibility', vis);
+            map.setLayoutProperty('outlines3d-line', 'visibility', vis);
+            map.setLayoutProperty('pedways3d', 'visibility', vis);
+        }
+        if (!hideOutlines) {
+            map.setPaintProperty('outlines3d-fill', 'fill-opacity', ['*', flat, ['case', ['get', 'mapped'], 0.22, 0.35]]);
+            map.setPaintProperty('outlines3d-line', 'line-opacity', flat);
+            map.setPaintProperty('pedways3d', 'line-opacity', 0.55 * flat);
+        }
         for (const { id, value } of translated) map.setPaintProperty(id, 'fill-translate', scaleOffsets(value, flat));
     }
     let fadeAnimation: { frame: number; finish: () => void } | null = null;
@@ -661,19 +1108,31 @@ export function createMap3d(options: Map3dOptions): Map3d {
 
     // --- picking --------------------------------------------------------
     const raycaster = new THREE.Raycaster();
-    const meshes = () => buildings.map(building => building.mesh);
-    const byMesh = (object: THREE.Object3D) => buildings.find(building => building.mesh === object);
+    const pickNear = new THREE.Vector3();
+    const pickFar = new THREE.Vector3();
+    const pickCandidates: THREE.Object3D[] = [];
+
+    function intersectBuildings(): THREE.Intersection<THREE.Object3D> | undefined {
+        pickCandidates.length = 0;
+        const ray = raycaster.ray;
+        for (let i = 0; i < buildings.length; i++) {
+            const b = buildings[i];
+            if (ray.intersectsBox(b.worldBox)) pickCandidates.push(b.mesh);
+        }
+        if (!pickCandidates.length) return undefined;
+        return raycaster.intersectObjects(pickCandidates, false)[0];
+    }
 
     /** The building under a screen point: the nearest mesh along the camera ray. */
     function pick(point: { x: number; y: number }): Hit | null {
         if (!haveMatrix || !buildings.length || opacity <= 0.001) return null;
         const canvas = map.getCanvas();
         const x = (point.x / canvas.clientWidth) * 2 - 1, y = 1 - (point.y / canvas.clientHeight) * 2;
-        const near = new THREE.Vector3(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
-        const far = new THREE.Vector3(x, y, 1).applyMatrix4(camera.projectionMatrixInverse);
-        raycaster.set(near, far.sub(near).normalize());
-        const hit = raycaster.intersectObjects(meshes(), false)[0];
-        const building = hit && byMesh(hit.object);
+        pickNear.set(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
+        pickFar.set(x, y, 1).applyMatrix4(camera.projectionMatrixInverse);
+        raycaster.set(pickNear, pickFar.sub(pickNear).normalize());
+        const hit = intersectBuildings();
+        const building = hit && meshToBuilding.get(hit.object);
         return building ? { building, lngLat: toLngLat(hit.point.x, hit.point.y) } : null;
     }
 
@@ -681,9 +1140,11 @@ export function createMap3d(options: Map3dOptions): Map3d {
     function buildingAt(lat: number, lon: number): BuildingMesh | undefined {
         if (!origin) return undefined;
         const at = toModel(lon, lat);
-        raycaster.set(new THREE.Vector3(at.x, at.y, 2000), new THREE.Vector3(0, 0, -1));
-        const hit = raycaster.intersectObjects(meshes(), false)[0];
-        return hit && byMesh(hit.object);
+        pickNear.set(at.x, at.y, 2000);
+        pickFar.set(0, 0, -1);
+        raycaster.set(pickNear, pickFar);
+        const hit = intersectBuildings();
+        return hit && meshToBuilding.get(hit.object);
     }
 
     // --- colours --------------------------------------------------------
@@ -713,26 +1174,47 @@ export function createMap3d(options: Map3dOptions): Map3d {
     tip.className = 'map3d-tip';
     tip.hidden = true;
     container.appendChild(tip);
-    let pending: MapMouseEvent | null = null;
-    const hover = (event: MapMouseEvent | null) => {
-        const hit = event ? pick(event.point) : null;
+    let pendingPoint: { x: number; y: number } | null = null;
+    const hover = (point: { x: number; y: number } | null) => {
+        if (point && map.isMoving()) {
+            tip.hidden = true;
+            return;
+        }
+        const hit = point ? pick(point) : null;
         const building = hit?.building.data.name ? hit.building : null;
         if (building !== hovered) {
+            const prev = hovered;
             hovered = building;
-            applyColours();
+            if (prev) prev.material.emissive.setHex(0);
+            if (hovered) hovered.material.emissive.setHex(HOVER_EMISSIVE);
+            map.triggerRepaint();
         }
         map.getCanvas().style.cursor = building ? 'pointer' : '';
-        if (!building || !event) { tip.hidden = true; return; }
+        if (!building || !point) { tip.hidden = true; return; }
         tip.textContent = building.indoor ? `${building.data.name} · Indoor map` : building.data.name;
-        tip.style.transform = `translate(${Math.round(event.point.x)}px, ${Math.round(event.point.y) - 14}px) translate(-50%, -100%)`;
+        tip.style.transform = `translate(${Math.round(point.x)}px, ${Math.round(point.y) - 14}px) translate(-50%, -100%)`;
         tip.hidden = false;
     };
-    map.on('mousemove', event => {
-        if (!pending) requestAnimationFrame(() => { const next = pending; pending = null; hover(next); });
-        pending = event;
+    // Attach hover directly on the canvas and stop bubble-phase mousemove propagation when no
+    // mouse button is pressed: prevents MapLibre's BlockableMapEventHandler from running
+    // map.unproject() -> terrain.pointCoordinate() -> synchronous gl.readPixels() on every mousemove!
+    const canvasEl = map.getCanvas();
+    canvasEl.addEventListener('mousemove', event => {
+        if (event.buttons === 0) {
+            event.stopPropagation();
+            const next = { x: event.offsetX, y: event.offsetY };
+            if (!pendingPoint) {
+                requestAnimationFrame(() => {
+                    const pt = pendingPoint;
+                    pendingPoint = null;
+                    hover(pt);
+                });
+            }
+            pendingPoint = next;
+        }
     });
-    map.on('mouseout', () => { pending = null; hover(null); });
-    map.on('movestart', () => { tip.hidden = true; });
+    canvasEl.addEventListener('mouseleave', () => { pendingPoint = null; hover(null); });
+    map.on('movestart', () => { pendingPoint = null; tip.hidden = true; });
     map.on('click', event => {
         const hit = pick(event.point);
         if (hit) {
@@ -747,6 +1229,12 @@ export function createMap3d(options: Map3dOptions): Map3d {
     // --- style, route and markers --------------------------------------
     let routeData = routeGeoJSON([]);
     let loaded = false;
+    function syncRouteLayerVisibility(): void {
+        if (!loaded) return;
+        const vis = routeData.features.length ? 'visible' : 'none';
+        map.setLayoutProperty('route3d-casing', 'visibility', vis);
+        map.setLayoutProperty('route3d-line', 'visibility', vis);
+    }
     map.on('load', () => {
         loaded = true;
         const style = map.getStyle();
@@ -758,6 +1246,28 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (item.type === 'fill-extrusion') map.setLayoutProperty(item.id, 'visibility', 'none');
             else if (item.type === 'fill' && item.paint && 'fill-translate' in item.paint) translated.push({ id: item.id, value: item.paint['fill-translate'] });
         }
+        // Single AWS Terrarium DEM source (z14 maxzoom) — avoids dual-DEM decoding and
+        // offscreen hillshade passes so terrain stays responsive at 60 FPS.
+        map.addSource(TERRAIN_SOURCE, {
+            type: 'raster-dem',
+            tiles: TERRAIN_TILES,
+            encoding: 'terrarium',
+            tileSize: 256,
+            maxzoom: TERRAIN_MAX_ZOOM,
+            bounds: TERRAIN_BOUNDS
+        });
+        try {
+            map.setSky({
+                'sky-color': '#bdd9f2',
+                'horizon-color': '#edf2f5',
+                'fog-color': '#e8ede9',
+                'sky-horizon-blend': 0.55,
+                'horizon-fog-blend': 0.7,
+                'fog-ground-blend': 0.72
+            });
+        } catch (error) {
+            console.warn('3D sky unavailable', error);
+        }
         map.addSource('outlines3d', { type: 'geojson', data: outlineData });
         const building = ['==', ['get', 'kind'], 'building'] as maplibregl.FilterSpecification;
         map.addLayer({ id: 'outlines3d-fill', type: 'fill', source: 'outlines3d', filter: building,
@@ -767,17 +1277,31 @@ export function createMap3d(options: Map3dOptions): Map3d {
             paint: { 'line-color': ['case', ['get', 'mapped'], '#2c7a56', '#b2c2ba'], 'line-width': ['case', ['get', 'mapped'], 1.6, 1.1] } }, firstSymbol);
         map.addLayer({ id: 'pedways3d', type: 'line', source: 'outlines3d', filter: ['==', ['get', 'kind'], 'pedway'], layout: round,
             paint: { 'line-color': '#2d7a5b', 'line-width': 2.5, 'line-dasharray': [1.6, 2] } }, firstSymbol);
-        applyOutlineOpacity();
+        applyOutlineOpacity(true);
         map.addSource('route3d', { type: 'geojson', data: routeData });
-        const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round' } } as const;
-        // The route sits on the ground below the buildings, so walls hide it naturally...
+        const line = { type: 'line', source: 'route3d', layout: { 'line-join': 'round', 'line-cap': 'round', visibility: 'none' } } as const;
+        // All ground route layers stay before `firstSymbol` so MapLibre keeps strictly 1 RTT stack.
+        // Occluded/indoor route dashes are rendered inside the Three.js custom layer above buildings.
         map.addLayer({ ...line, id: 'route3d-casing', paint: { 'line-color': '#ffffff', 'line-width': 9, 'line-opacity': 0.92 } }, firstSymbol);
         map.addLayer({ ...line, id: 'route3d-line', paint: { 'line-color': ROUTE_COLOR, 'line-width': 5 } }, firstSymbol);
+        syncRouteLayerVisibility();
         map.addLayer(layer, firstSymbol);
-        // ...and a faint dashed copy above everything shows the parts that run
-        // indoors or behind a building (MapLibre draws layers above 3D ones without depth).
-        map.addLayer({ ...line, id: 'route3d-hidden', layout: { 'line-join': 'round', 'line-cap': 'butt' },
-            paint: { 'line-color': ROUTE_COLOR, 'line-width': 3, 'line-opacity': 0.55, 'line-dasharray': [1.2, 1.4] } });
+        if (terrainActive) setTerrainEnabled(true);
+    });
+    map.on('sourcedata', event => {
+        if (event.sourceId !== TERRAIN_SOURCE || !terrainActive) return;
+        if (!elevationsSettled) {
+            scheduleElevationSync(false);
+        } else if (event.isSourceLoaded) {
+            const targetZoom = Math.min(TERRAIN_MAX_ZOOM, Math.floor(map.getZoom()));
+            if (targetZoom > lastRefinedZoom) scheduleElevationSync(true);
+        }
+    });
+    map.on('terrain', () => {
+        if (!terrainActive || !elevationsSettled) scheduleElevationSync(false);
+    });
+    map.on('idle', () => {
+        if (terrainActive && !elevationsSettled) scheduleElevationSync(false);
     });
     fetch(options.dataUrl ?? DATA_URL)
         .then(response => {
@@ -786,6 +1310,13 @@ export function createMap3d(options: Map3dOptions): Map3d {
         })
         .then(addBuildings)
         .catch((error: unknown) => console.error(error));
+    fetch(options.treesUrl ?? TREES_URL)
+        .then(response => {
+            if (!response.ok) throw new Error(`3D trees failed to load (${response.status})`);
+            return response.json() as Promise<RawCampusTrees>;
+        })
+        .then(addTrees)
+        .catch((error: unknown) => console.warn(error));
 
     const markerOf = (html: string, anchor: 'center' | 'bottom', offset: [number, number]) => {
         const element = document.createElement('div');
@@ -823,6 +1354,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             resetContainer();
             const { center, zoom } = leafletToMaplibre(view);
             map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
+            setTerrainEnabled(true);
             setOpacity(0);
             map.easeTo({ pitch: PITCH, duration: ENTER_MS, easing: ease, animate: motion() });
             void animateOpacity(1, ENTER_MS);
@@ -840,6 +1372,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             const target = current();
             const { center, zoom } = leafletToMaplibre(target);
             if (!motion()) {
+                setTerrainEnabled(false);
                 map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
                 setOpacity(0);
                 return Promise.resolve(target);
@@ -853,6 +1386,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
                     settleLeave = null;
                     clearTimeout(timer);
                     map.off('moveend', onEnd);
+                    if (!cancelled) setTerrainEnabled(false);
                     resolve(cancelled ? null : current());
                 };
                 const onEnd = () => settle(false);
@@ -884,6 +1418,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
                 });
                 if (!finished) return false;
             }
+            setTerrainEnabled(false);
             shown = false;
             container.classList.add('is-idle');
             container.style.transition = container.style.opacity = container.style.pointerEvents = '';
@@ -894,6 +1429,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             map.stop();
             shown = true;
             resetContainer();
+            setTerrainEnabled(true);
             // Reverse in about the time already spent leaving.
             const duration = Math.max(250, ENTER_MS * (1 - opacity));
             map.easeTo({ ...(returnTo ?? { pitch: PITCH }), duration, easing: ease, animate: motion() });
@@ -905,8 +1441,14 @@ export function createMap3d(options: Map3dOptions): Map3d {
             if (loaded) (map.getSource('outlines3d') as GeoJSONSource | undefined)?.setData(outlineData);
         },
         setRoute(lines) {
+            routeLines = lines;
             routeData = routeGeoJSON(lines);
-            if (loaded) (map.getSource('route3d') as GeoJSONSource | undefined)?.setData(routeData);
+            if (loaded) {
+                (map.getSource('route3d') as GeoJSONSource | undefined)?.setData(routeData);
+                syncRouteLayerVisibility();
+            }
+            updateRouteOverlay();
+            map.triggerRepaint();
         },
         setMarkers(start, end) {
             for (const [marker, point] of [[markers.start, start], [markers.end, end]] as const) {
