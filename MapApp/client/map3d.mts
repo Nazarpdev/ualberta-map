@@ -50,7 +50,9 @@ const ROUTE_COLOR = '#1b6b4b';
 const COLORS = { base: '#ece7df', indoor: '#c9e3d1', start: '#3f9a70', end: '#d9483b' } as const;
 const HOVER_EMISSIVE = 0x3a3a3a;
 const MIN_ZOOM = 14, MAX_ZOOM = 21, PITCH = 60;
-const FLATTEN_MS = 800, FADE_MS = 250;
+const ENTER_MS = 900, FLATTEN_MS = 800, SINK_MS = 450, FADE_MS = 250;
+/** One curve for both the camera and the buildings, so they move together. */
+const ease = (t: number): number => t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 const LAYER_ID = 'campus-buildings-3d';
 
 interface BuildingMesh { data: CampusBuilding; mesh: THREE.Mesh; material: THREE.MeshLambertMaterial; indoor: boolean; key: string }
@@ -78,6 +80,8 @@ export function createMap3d(options: Map3dOptions): Map3d {
         if (clamped[0] !== center[0] || clamped[1] !== center[1]) map.jumpTo({ center: clamped });
     });
 
+    const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
     // --- three.js scene -------------------------------------------------
     const scene = new THREE.Scene();
     const camera = new THREE.Camera();
@@ -87,7 +91,9 @@ export function createMap3d(options: Map3dOptions): Map3d {
     sun.position.set(-0.45, -0.7, 1); // from the south-west, as the afternoon sun
     scene.add(hemi, sun);
     const buildings: BuildingMesh[] = [];
-    const modelMatrix = new THREE.Matrix4();
+    const baseMatrix = new THREE.Matrix4(), modelMatrix = new THREE.Matrix4();
+    /** How far the buildings have risen out of the ground: 0 flat, 1 full height. */
+    let rise = 0;
     let origin: maplibregl.MercatorCoordinate | null = null, metre = 1;
     let renderer: THREE.WebGLRenderer | null = null;
     let haveMatrix = false;
@@ -105,7 +111,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
             }
         },
         render(_gl, args: CustomRenderMethodInput) {
-            if (!renderer || !origin) return;
+            if (!renderer || !origin || rise <= 0.001) return;
             camera.projectionMatrix.fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]).multiply(modelMatrix);
             camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
             haveMatrix = true;
@@ -130,7 +136,8 @@ export function createMap3d(options: Map3dOptions): Map3d {
         metre = origin.meterInMercatorCoordinateUnits();
         // Mercator y points south; flipping it here keeps the meshes in
         // east/north/up metres and the overall transform right-handed.
-        modelMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
+        baseMatrix.makeTranslation(origin.x, origin.y, 0).scale(new THREE.Vector3(metre, -metre, metre));
+        setRise(rise);
         for (const item of data.buildings) {
             const geometry = new THREE.BufferGeometry();
             geometry.setAttribute('position', new THREE.BufferAttribute(item.positions, 3));
@@ -144,6 +151,37 @@ export function createMap3d(options: Map3dOptions): Map3d {
             buildings.push({ data: item, mesh, material, indoor: Boolean(key) && indoorKeys.has(key), key });
         }
         applyColours();
+        // Data that arrives after the tilt-in still grows out of the ground.
+        if (!container.hidden && !riseAnimation) { setRise(0); void animateRise(1, ENTER_MS); }
+    }
+
+    // --- rising and sinking ---------------------------------------------
+    function setRise(value: number): void {
+        rise = value;
+        // Scale heights only (local z); never fully zero, so the matrix stays invertible.
+        modelMatrix.copy(baseMatrix).scale(new THREE.Vector3(1, 1, Math.max(rise, 1e-3)));
+        map.triggerRepaint();
+    }
+    let riseAnimation: { frame: number; finish: () => void } | null = null;
+    /** Animate `rise` to `to`; resolves when done or when another animation replaces it. */
+    function animateRise(to: number, duration: number): Promise<void> {
+        riseAnimation?.finish();
+        if (!motion() || rise === to) { setRise(to); return Promise.resolve(); }
+        const from = rise, start = performance.now();
+        return new Promise(resolve => {
+            const animation = {
+                frame: 0,
+                finish: () => { cancelAnimationFrame(animation.frame); if (riseAnimation === animation) riseAnimation = null; resolve(); }
+            };
+            const step = (now: number) => {
+                const t = Math.min(1, (now - start) / duration);
+                setRise(from + (to - from) * ease(t));
+                if (t < 1) animation.frame = requestAnimationFrame(step);
+                else animation.finish();
+            };
+            riseAnimation = animation;
+            animation.frame = requestAnimationFrame(step);
+        });
     }
 
     // --- picking --------------------------------------------------------
@@ -153,7 +191,7 @@ export function createMap3d(options: Map3dOptions): Map3d {
 
     /** The building under a screen point: the nearest mesh along the camera ray. */
     function pick(point: { x: number; y: number }): Hit | null {
-        if (!haveMatrix || !buildings.length) return null;
+        if (!haveMatrix || !buildings.length || rise < 1) return null; // the ray would miss half-risen meshes
         const canvas = map.getCanvas();
         const x = (point.x / canvas.clientWidth) * 2 - 1, y = 1 - (point.y / canvas.clientHeight) * 2;
         const near = new THREE.Vector3(x, y, -1).applyMatrix4(camera.projectionMatrixInverse);
@@ -272,8 +310,6 @@ export function createMap3d(options: Map3dOptions): Map3d {
         end: markerOf(options.markerHtml.end, 'bottom', [0, 2])
     };
 
-    const motion = () => !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
     return {
         get visible() { return !container.hidden; },
         show(view) {
@@ -281,7 +317,9 @@ export function createMap3d(options: Map3dOptions): Map3d {
             map.resize();
             const { center, zoom } = leafletToMaplibre(view);
             map.jumpTo({ center: clampCenter(center, campusBounds), zoom, pitch: 0, bearing: 0 });
-            map.easeTo({ pitch: PITCH, duration: 900, animate: motion() });
+            setRise(0);
+            map.easeTo({ pitch: PITCH, duration: ENTER_MS, easing: ease, animate: motion() });
+            void animateRise(1, ENTER_MS);
         },
         flatten(snapZoom = zoom => zoom) {
             map.stop();
@@ -294,15 +332,19 @@ export function createMap3d(options: Map3dOptions): Map3d {
             const target = current();
             const { center, zoom } = leafletToMaplibre(target);
             const flat = map.getPitch() < 0.5 && Math.abs(map.getBearing()) < 0.5 && Math.abs(map.getZoom() - zoom) < 0.01;
-            if (flat || !motion()) {
+            if (!motion()) {
                 map.jumpTo({ center, zoom, pitch: 0, bearing: 0 });
+                setRise(0);
                 return Promise.resolve(target);
             }
+            // Already looking straight down: just sink the buildings.
+            if (flat) return animateRise(0, SINK_MS).then(() => target);
+            void animateRise(0, FLATTEN_MS);
             return new Promise(resolve => {
                 const done = () => { clearTimeout(timer); map.off('moveend', done); resolve(current()); };
-                const timer = setTimeout(done, FLATTEN_MS + 400); // in case moveend never comes
+                const timer = setTimeout(done, FLATTEN_MS * 2 + 500); // only if moveend never comes
                 map.once('moveend', done);
-                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration: FLATTEN_MS });
+                map.easeTo({ center, zoom, pitch: 0, bearing: 0, duration: FLATTEN_MS, easing: ease });
             });
         },
         async hide(fade = false) {
